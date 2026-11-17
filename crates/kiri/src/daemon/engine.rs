@@ -5518,6 +5518,25 @@ impl Engine {
         layers: impl Iterator<Item = (&'a str, &'a str, Option<u64>)>,
         require_durable: bool,
     ) -> io::Result<Vec<(String, String, u64)>> {
+        let layers: Vec<_> = layers.collect();
+        // asked before the lock: a create whose layers are all there doesn't wait behind another's send
+        let mut all_there = true;
+        for &(digest, expected_diff_id, _) in &layers {
+            let durable = self.is_layer_durable(digest, expected_diff_id);
+            if !has_layer(digest, expected_diff_id)?
+                || (require_durable && !durable)
+                || (durable && self.store.blob_path(digest).is_ok_and(|p| p.is_file()))
+            {
+                all_there = false;
+                break;
+            }
+        }
+        if all_there {
+            for &(digest, _, _) in &layers {
+                self.note_ensured_layer(digest);
+            }
+            return Ok(Vec::new());
+        }
         let _one_at_a_time = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         let mut unpacked: Vec<(String, String, u64)> = Vec::new();
         for (digest, expected_diff_id, layer_size) in layers {

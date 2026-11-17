@@ -168,6 +168,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         super::relay::listen_engine().inspect_err(|e| eprintln!("kiri-init: no engine socket for containers: {e}")).ok()
     };
     let copies = super::copy::listen()?;
+    let layer_sends = super::relay::listen_vsock(kiri_proto::LAYER_PORT)?;
     // USB passthrough (VM only: on a Linux host containers see the host's devices).
     let usb = if host_process { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
     let udp = super::relay::listen_udp()?;
@@ -207,6 +208,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: layer_sends.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: usb.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: pressure.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLPRI, revents: 0 });
@@ -353,6 +355,10 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             }
             if let Some(l) = usb.as_ref().filter(|l| pfd.fd == l.as_raw_fd()) {
                 super::usb::accept(l);
+                continue;
+            }
+            if pfd.fd == layer_sends.as_raw_fd() {
+                layers::accept(&layer_sends, &paths.layers);
                 continue;
             }
             if pfd.fd == copies.as_raw_fd() {
@@ -1341,7 +1347,7 @@ fn clock_adjustment(now_ns: u64, target_ns: u64) -> ClockAdjust {
 }
 
 /// Reads one frame into `buf`. Returns false on a clean end of stream.
-fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<bool> {
+pub(super) fn read_frame(conn: &mut File, buf: &mut Vec<u8>) -> io::Result<bool> {
     buf.resize(4, 0);
     if let Err(e) = conn.read_exact(&mut buf[..4]) {
         return if e.kind() == io::ErrorKind::UnexpectedEof { Ok(false) } else { Err(e) };

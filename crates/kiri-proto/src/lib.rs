@@ -94,7 +94,8 @@ pub const OUTPUT_WINDOW: usize = 4 << 20;
 /// `LayerInventory`, and `copy_op::PACK_LAYER`: an older agent's `Hello`
 /// lacks `store_id`.
 /// 16 added `OutputConsumed`, without which a process's output stops after `OUTPUT_WINDOW` bytes.
-pub const PROTOCOL: u16 = 16;
+/// 17 added `LAYER_PORT`, on which an older agent sends nothing back.
+pub const PROTOCOL: u16 = 17;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
@@ -461,6 +462,9 @@ pub enum Msg<'a> {
 
 /// vsock port of the guest's copy service: one connection per copy.
 pub const COPY_PORT: u32 = 1028;
+
+/// vsock port the host sends a layer on: `LayerBegin` and the blob, answered by `LayerStored` or `Error`; one connection per layer.
+pub const LAYER_PORT: u32 = 1042;
 
 /// vsock port of the host's DNS relay (VM only). The agent sends a lookup
 /// the VM's gateway resolver didn't answer as `u16 len | query`, as DNS over

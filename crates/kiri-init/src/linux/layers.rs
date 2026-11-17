@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kiri_proto::{LayerBegin, LayerFormat, UnpackMeter};
+use kiri_proto::{LayerBegin, LayerFormat, LayerStored, Msg, UnpackMeter};
 use sha2::{Digest, Sha256};
 
 use super::{inroot, sys};
@@ -184,6 +184,53 @@ fn layer_disk_usage(root: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Takes every layer the host is sending and unpacks each in a child, so the agent's loop serves every container meanwhile.
+pub fn accept(listener: &OwnedFd, root: &Path) {
+    loop {
+        // SAFETY: accept4 on a listening socket we own; the fd is owned immediately.
+        let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: a fresh descriptor from accept4.
+        let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the agent is single-threaded, so the child is a consistent copy; it only uses the connection, then exits.
+        match unsafe { libc::fork() } {
+            0 => {
+                let code = match serve(fs::File::from(sock), root) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("kiri-init: layer: {e}");
+                        1
+                    }
+                };
+                // SAFETY: leaving the child without running the parent's destructors.
+                unsafe { libc::_exit(code) }
+            }
+            pid if pid < 0 => eprintln!("kiri-init: layer: fork: {}", io::Error::last_os_error()),
+            // the agent reaps it like any other child
+            _ => drop(sock),
+        }
+    }
+}
+
+/// One layer from the host: its `LayerBegin`, the blob, and the answer back.
+fn serve(mut conn: fs::File, root: &Path) -> io::Result<()> {
+    let mut frame = Vec::new();
+    if !super::agent::read_frame(&mut conn, &mut frame)? {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    match kiri_proto::decode(&frame) {
+        Ok(Msg::LayerBegin(begin)) => match receive(&mut conn, &begin, root) {
+            Ok(stored) => Msg::LayerStored(LayerStored { unpacked_bytes: stored.unpacked_bytes, elapsed_ns: stored.elapsed_ns, diff_id: &stored.diff_id }).encode(&mut out),
+            Err(e) => Msg::Error(&format!("unpack {}: {e}", begin.digest)).encode(&mut out),
+        },
+        other => Msg::Error(&format!("expected LayerBegin, got {other:?}")).encode(&mut out),
+    }
+    conn.write_all(&out)
 }
 
 /// Reads exactly `begin.size` bytes of blob from `stream` and unpacks them.

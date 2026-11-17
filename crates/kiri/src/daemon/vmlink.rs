@@ -850,7 +850,10 @@ impl VmLink {
     }
 
     pub fn send_layer(&self, digest: &str, expected_diff_id: &str, blob: &Path) -> io::Result<(String, u64)> {
-        self.rpc.send_layer(&self.layers, digest, expected_diff_id, blob)
+        // a connection of its own: the control link carries every other request meanwhile
+        let guest = self.connect(kiri_proto::LAYER_PORT)?;
+        Channel::new(File::from(guest.fd.try_clone()?), WRITE_TIMEOUT, FAST_CALL_TIMEOUT, LONG_CALL_TIMEOUT, |_| {})?
+            .send_layer(&self.layers, digest, expected_diff_id, blob)
     }
 
     #[allow(clippy::too_many_arguments)]
