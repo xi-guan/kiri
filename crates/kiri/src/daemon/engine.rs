@@ -4053,13 +4053,17 @@ impl Engine {
         }
     }
 
-    /// Removes a deleted volume from the persisted size map and bumps generation.
-    fn forget_volume_size(&self, name: &str) {
+    /// Removes deleted volumes from the persisted size map and bumps generation.
+    fn forget_volume_sizes<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
         let mut c = self.volume_sizes_cache.lock().unwrap_or_else(|e| e.into_inner());
         c.generation = c.generation.wrapping_add(1);
         c.measured_at = None;
-        c.dirty.remove(name);
-        if c.sizes.remove(name).is_some() {
+        let mut removed = false;
+        for name in names {
+            c.dirty.remove(name);
+            removed |= c.sizes.remove(name).is_some();
+        }
+        if removed {
             c.save();
         }
     }
@@ -8583,6 +8587,24 @@ impl Engine {
         Ok(())
     }
 
+    /// `docker volume prune`: removes those of `names` no container uses and returns them.
+    pub fn volume_prune(&self, names: &[String]) -> Vec<String> {
+        let unused: Vec<String> = names.iter().filter(|n| self.volume_users(n).is_empty()).cloned().collect();
+        let gone = self.lock_volumes().forget_all(&unused);
+        self.forget_volume_sizes(gone.iter().map(String::as_str));
+        for n in &gone {
+            self.emit_volume("destroy", n);
+        }
+        if !gone.is_empty()
+            && let Ok(vm) = self.vm()
+        {
+            for n in &gone {
+                let _ = vm.remove_volume(n);
+            }
+        }
+        gone
+    }
+
     /// Forgets a volume and deletes its data in the guest.
     /// The anonymous volumes of a removed container that no other container
     /// uses: one made with `--volumes-from` keeps them, as in Docker.
@@ -8615,7 +8637,7 @@ impl Engine {
     fn forget_volume(&self, name: &str) -> bool {
         let forgot = self.lock_volumes().forget(name);
         if forgot {
-            self.forget_volume_size(name);
+            self.forget_volume_sizes([name]);
             self.emit_volume("destroy", name);
         }
         forgot

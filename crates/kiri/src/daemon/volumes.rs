@@ -43,6 +43,8 @@ pub struct Volume {
 pub struct Volumes {
     list: Vec<Volume>,
     path: PathBuf,
+    #[cfg(test)]
+    saves: std::cell::Cell<usize>,
 }
 
 impl Volumes {
@@ -53,10 +55,17 @@ impl Volumes {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        Ok(Volumes { list, path })
+        Ok(Volumes {
+            list,
+            path,
+            #[cfg(test)]
+            saves: Default::default(),
+        })
     }
 
     fn save(&self) {
+        #[cfg(test)]
+        self.saves.set(self.saves.get() + 1);
         if let Ok(json) = serde_json::to_vec(&self.list) {
             let tmp = self.path.with_extension("json.tmp");
             if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
@@ -123,6 +132,17 @@ impl Volumes {
             self.save();
         }
         removed
+    }
+
+    /// Forgets those of `names` there are and returns them: the list is written once, however many go.
+    pub fn forget_all(&mut self, names: &[String]) -> Vec<String> {
+        let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        let (gone, kept): (Vec<Volume>, Vec<Volume>) = std::mem::take(&mut self.list).into_iter().partition(|v| names.contains(v.name.as_str()));
+        self.list = kept;
+        if !gone.is_empty() {
+            self.save();
+        }
+        gone.into_iter().map(|v| v.name).collect()
     }
 }
 
@@ -264,6 +284,30 @@ fn cifs_device(device: &str, resolve: &impl Fn(&str) -> Option<String>) -> Strin
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_prune_writes_the_list_once() {
+        let dir = std::env::temp_dir().join(format!("kiri-volumes-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = Volumes::load(&dir).unwrap();
+        let names: Vec<String> = (0..50).map(|i| format!("v{i}")).collect();
+        for n in &names {
+            v.ensure(n, serde_json::Value::Null, true).unwrap();
+        }
+        v.saves.set(0);
+        let mut gone = v.forget_all(&[names[..49].to_vec(), vec!["never-there".to_owned()]].concat());
+        gone.sort();
+        let mut want = names[..49].to_vec();
+        want.sort();
+        assert_eq!(gone, want);
+        assert_eq!(v.saves.get(), 1);
+        let on_disk = Volumes::load(&dir).unwrap();
+        assert_eq!(on_disk.all().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["v49"]);
+        assert!(v.forget_all(&["never-there".to_owned()]).is_empty());
+        assert_eq!(v.saves.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn local_options_like_docker() {

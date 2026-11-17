@@ -3536,10 +3536,7 @@ fn volume_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         .filter(|v| (all || v.anonymous) && v.options.is_empty() && f.labels(&v.labels) && engine.volume_users(&v.name).is_empty())
         .map(|v| v.name)
         .collect();
-    for n in &unused {
-        let _ = engine.volume_remove(n, false);
-    }
-    Ok(json!({"VolumesDeleted": unused, "SpaceReclaimed": 0}))
+    Ok(json!({"VolumesDeleted": engine.volume_prune(&unused), "SpaceReclaimed": 0}))
 }
 
 fn volumes(req: &Request, engine: &Engine) -> Result<Value, Error> {

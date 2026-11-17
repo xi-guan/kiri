@@ -1416,6 +1416,12 @@ mod disk_usage_tests {
         assert!(!saved_raw.contains_key("new_vol"));
         assert_eq!(saved_raw.get("pg_data"), Some(&807_700_000));
 
+        engine.volume_ensure("pruned_vol", json!({}), false).unwrap();
+        assert_eq!(engine.volume_prune(&["pruned_vol".to_owned()]), ["pruned_vol"]);
+        let saved_raw: HashMap<String, u64> =
+            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap()).unwrap();
+        assert!(!saved_raw.contains_key("pruned_vol"), "a prune forgets the size too");
+
         engine.mark_volumes_dirty([&"pg_data".to_owned()]);
         assert_eq!(super::volume_sizes(&engine).unwrap(), json!({"sizes": {"empty_vol": 0, "nfs_vol": -1}}));
 
