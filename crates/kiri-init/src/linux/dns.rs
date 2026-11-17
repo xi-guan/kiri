@@ -15,7 +15,8 @@
 //! while the Mac itself resolves fine. So a lookup the gateway refuses, or
 //! leaves unanswered for `FALLBACK_AFTER`, is asked again through the Kiri
 //! daemon on the Mac, over vsock, which asks the Mac's own resolvers
-//! (crates/kiri/src/daemon/dns.rs). A container's own `--dns` servers are
+//! (crates/kiri/src/daemon/dns.rs), and for `RESOLVER_BACKOFF` after that
+//! lookups go to the daemon first. A container's own `--dns` servers are
 //! tried in the order given, as Docker's embedded DNS does (at most
 //! `MAX_OWN_SERVERS`, each given `OWN_WAIT`): the next one when one refuses
 //! (nothing listens, the network or host is unreachable, or it answers
@@ -64,6 +65,8 @@ const RELAY_BACKOFF: Duration = Duration::from_secs(5);
 /// that loses the race is simply replaced by the host's. (A container's own
 /// `--dns` server has `OWN_WAIT` before its next one is asked.)
 const FALLBACK_AFTER: Duration = Duration::from_secs(1);
+/// After the VM's resolver failed a lookup, the host is asked first for this long: each lookup would wait `FALLBACK_AFTER` again.
+const RESOLVER_BACKOFF: Duration = Duration::from_secs(30);
 /// Docker's limit: it uses the first three `--dns` servers and no more.
 pub const MAX_OWN_SERVERS: usize = 3;
 /// How long one of a container's own `--dns` servers has to answer before the
@@ -208,6 +211,8 @@ pub struct Dns {
     /// `127.0.0.11` server started or updated on `network connect` knows
     /// whether the container also holds an external network.
     container_bridges: HashMap<i32, Vec<String>>,
+    /// The VM's resolver refused a lookup or left it unanswered: the host is asked first until then.
+    resolver_down_until: Option<Instant>,
 }
 
 /// A fresh `Server::id`.
@@ -801,6 +806,8 @@ impl Dns {
         let id = u16::from_be_bytes([msg[0], msg[1]]);
         msg[0..2].copy_from_slice(&our.to_be_bytes());
         let may_relay = self.relay && own.is_none();
+        // the resolver failed a lookup lately: the host first, as with `prefer_relay`
+        let host_first = self.prefer_relay || self.resolver_down_until.is_some_and(|t| now < t);
         let use_tcp = tcp_client.is_some();
         let mut own_at = None;
         let mut upstream_at = 0;
@@ -813,7 +820,7 @@ impl Dns {
                 own_at = Some(i);
                 Some(s)
             }),
-            None if self.prefer_relay && may_relay => None,
+            None if host_first && may_relay => None,
             None => upstreams.iter().enumerate().find_map(|(i, d)| {
                 let s = ask_dest(*d, &msg, use_tcp)?;
                 upstream_at = i;
@@ -825,7 +832,7 @@ impl Dns {
             Some((s, tcp_send)) => (s, tcp_send, false),
             None => match may_relay.then(|| self.relay_stream(&msg)).flatten() {
                 Some(s) => (s, None, true),
-                None if self.prefer_relay && own.is_none() => match upstreams.iter().enumerate().find_map(|(i, d)| {
+                None if host_first && own.is_none() => match upstreams.iter().enumerate().find_map(|(i, d)| {
                     let s = ask_dest(*d, &msg, use_tcp)?;
                     upstream_at = i;
                     Some(s)
@@ -980,6 +987,7 @@ impl Dns {
             return false;
         }
         self.pending[at].may_relay = false;
+        self.resolver_down_until = Some(Instant::now() + RESOLVER_BACKOFF);
         let query = std::mem::take(&mut self.pending[at].query);
         let stream = self.relay_stream(&query);
         let p = &mut self.pending[at];
@@ -2879,6 +2887,37 @@ mod tests {
         assert!(until > Instant::now());
         assert!(dns.relay_stream(b"query").is_none());
         assert_eq!(dns.relay_down_until, Some(until), "not tried again while backing off");
+    }
+
+    #[test]
+    fn a_resolver_that_failed_a_lookup_is_not_asked_first_for_a_while() {
+        let mut dns = Dns { relay: true, ..Default::default() };
+        dns.servers.push(Server { id: super::server_id(), bridges: vec!["kiri0".into()], sock: udp_socket().unwrap(), container: None });
+        let client = super::sockaddr([172, 17, 0, 2], 4000);
+        let q = query("example.com", 1);
+        // No host to dial in a test, so `relay_down_until` tells whether the host was tried.
+        // Loopback as the resolver: sending always works, and it is asked alone.
+        dns.forward(0, &q, client, &[[127, 0, 0, 1]]);
+        assert_eq!(dns.pending.len(), 1);
+        assert!(dns.relay_down_until.is_none() && dns.resolver_down_until.is_none());
+        // It leaves that lookup unanswered: through the host, and the next ones go there first.
+        dns.pending[0].sent = Instant::now() - super::FALLBACK_AFTER;
+        dns.on_timer();
+        assert!(dns.resolver_down_until.is_some_and(|t| t > Instant::now()));
+        dns.relay_down_until = None;
+        dns.forward(0, &q, client, &[[127, 0, 0, 1]]);
+        assert!(dns.relay_down_until.is_some(), "the host was not tried first");
+        assert_eq!(dns.pending.len(), 2, "the host can't take it: the resolver is still asked");
+        assert!(dns.pending[1].relayed.is_none());
+        // A container's own `--dns` servers are asked as ever.
+        dns.relay_down_until = None;
+        dns.set_upstream([172, 17, 0, 3], vec![[127, 0, 0, 1]]);
+        dns.forward(0, &q, super::sockaddr([172, 17, 0, 3], 4000), &[[127, 0, 0, 1]]);
+        assert!(dns.relay_down_until.is_none() && dns.pending.len() == 3);
+        // The wait over, the resolver is asked first again.
+        dns.resolver_down_until = Some(Instant::now());
+        dns.forward(0, &q, client, &[[127, 0, 0, 1]]);
+        assert!(dns.relay_down_until.is_none() && dns.pending.len() == 4);
     }
 
     #[test]
