@@ -323,13 +323,7 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                 // Events come in bursts (create, start, …): one refresh per burst. Anything
                 // else ends the burst and runs after it, so a removal among the events (58
                 // failed ones going 60 ms apart) isn't lost and each shows as it's done.
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(60)) {
-                        Ok(Cmd::Refresh) => {}
-                        Ok(other) => break next = Some(other),
-                        Err(_) => break,
-                    }
-                }
+                next = burst_end(&rx);
                 refresh(&mut connected);
             }
             Ok(Cmd::Pull(name)) => pull(name),
@@ -446,6 +440,22 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
             }
         }
     }
+}
+
+/// How long a burst of events may put its refresh off: events that never pause would put it off for good.
+const BURST_MAX: Duration = Duration::from_millis(500);
+
+/// Waits for a burst of refresh requests to end; returns the other command that ended it, if one did.
+fn burst_end(rx: &Receiver<Cmd>) -> Option<Cmd> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < BURST_MAX {
+        match rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(Cmd::Refresh) => {}
+            Ok(other) => return Some(other),
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 /// Whether an engine `/events` line can alter container, image, volume or
@@ -2611,6 +2621,28 @@ mod tests {
             let err = expect_done(action, not_found()).unwrap_err();
             assert_eq!(err.to_string(), "No such container: gone", "{action} must fail on 404");
         }
+    }
+
+    #[test]
+    fn events_that_never_pause_still_get_a_refresh() {
+        use super::{BURST_MAX, Cmd, burst_end};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + BURST_MAX * 4;
+            while std::time::Instant::now() < until && tx.send(Cmd::Refresh).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(burst_end(&rx).is_none());
+        assert!(started.elapsed() < BURST_MAX * 2, "waited {:?} for the events to pause", started.elapsed());
+        drop(rx);
+        sender.join().unwrap();
+        // a command among the refreshes ends the burst and is handed back
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Cmd::Refresh).unwrap();
+        tx.send(Cmd::Stop).unwrap();
+        assert!(matches!(burst_end(&rx), Some(Cmd::Stop)));
     }
 
     #[test]
