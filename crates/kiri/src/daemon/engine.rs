@@ -11228,6 +11228,37 @@ mod vm_recovery_tests {
     }
 
     #[test]
+    fn concurrent_saves_leave_the_newest_state_on_disk() {
+        let dir = std::env::temp_dir().join(format!("kiri-save-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let image = Image {
+            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
+            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(), mirror: None,
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let id = engine.create(Some("saved".into()), spec, &image).unwrap();
+        for round in 0..300 {
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        engine.lock().containers.get_mut(&id).unwrap().restart_count += 1;
+                        engine.save();
+                    });
+                }
+            });
+            let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(&engine.records).unwrap()).unwrap();
+            assert_eq!(saved[0].restart_count, engine.lock().containers[&id].restart_count, "round {round}: an older snapshot was written last");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn vm_loss_recovers_running_policies_but_preserves_user_stops() {
         let dir = std::env::temp_dir().join(format!("kiri-vm-recovery-{}", std::process::id()));
         let store = Store::open(&dir).unwrap();
