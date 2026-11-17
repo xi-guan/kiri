@@ -30,7 +30,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,10 @@ use serde::{Deserialize, Serialize};
 use kiri_proto::Stream;
 
 pub const DEFAULT_MAX_SIZE: u64 = 10 << 20;
+/// How far a `docker logs -f` reader may fall behind before it is cut off; the log itself keeps everything.
+const FOLLOW_BEHIND: usize = 64 << 20;
+/// What a queued record costs beyond its bytes, so a flood of short lines is bounded too.
+const RECORD_COST: usize = 64;
 pub const DEFAULT_MAX_FILE: u32 = 3;
 /// Docker splits lines longer than this into several messages.
 const MAX_LINE: usize = 16 << 10;
@@ -204,9 +210,53 @@ pub struct Log {
     buf: Vec<u8>,
     flushed: Instant,
     /// `docker logs -f` readers, sent each record as it is kept.
-    followers: Vec<Sender<Record>>,
+    followers: Vec<Follower>,
     /// Kept in memory, not on disk (see `keep_in_memory`).
     ring: Option<Ring>,
+}
+
+/// A `docker logs -f` reader's queue, as the log sees it.
+#[derive(Debug)]
+pub struct Follower {
+    tx: Sender<Record>,
+    behind: Arc<AtomicUsize>,
+}
+
+/// The reader's side: what it has taken no longer counts against `FOLLOW_BEHIND`.
+pub struct Following {
+    rx: Receiver<Record>,
+    behind: Arc<AtomicUsize>,
+}
+
+pub fn follow() -> (Follower, Following) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let behind = Arc::new(AtomicUsize::new(0));
+    (Follower { tx, behind: behind.clone() }, Following { rx, behind })
+}
+
+impl Follower {
+    /// False once the reader is gone or too far behind: either way it is dropped, which ends its stream.
+    fn send(&self, rec: Record) -> bool {
+        let cost = rec.data.len() + RECORD_COST;
+        if self.behind.fetch_add(cost, Ordering::Relaxed) + cost > FOLLOW_BEHIND {
+            return false;
+        }
+        self.tx.send(rec).is_ok()
+    }
+}
+
+impl Following {
+    pub fn recv(&self) -> Result<Record, RecvError> {
+        self.rx.recv().inspect(|r| self.took(r))
+    }
+
+    pub fn try_recv(&self) -> Result<Record, TryRecvError> {
+        self.rx.try_recv().inspect(|r| self.took(r))
+    }
+
+    fn took(&self, r: &Record) {
+        self.behind.fetch_sub(r.data.len() + RECORD_COST, Ordering::Relaxed);
+    }
 }
 
 /// The newest records, encoded as in a file, and where the oldest kept
@@ -276,7 +326,7 @@ impl Log {
         for line in split(data) {
             if !self.followers.is_empty() {
                 let rec = Record { stream, time, data: line.to_vec() };
-                self.followers.retain(|tx| tx.send(rec.clone()).is_ok());
+                self.followers.retain(|f| f.send(rec.clone()));
             }
             if self.off {
                 continue;
@@ -344,7 +394,7 @@ impl Log {
     /// comes after it: taken under this log's lock, so nothing is missed or
     /// sent twice. The files are opened now, so rotation later does not
     /// move them under the reader.
-    pub fn snapshot(&mut self, follow: Option<Sender<Record>>) -> Snapshot {
+    pub fn snapshot(&mut self, follow: Option<Follower>) -> Snapshot {
         self.flush();
         if let Some(tx) = follow {
             self.followers.push(tx);
@@ -626,7 +676,6 @@ pub fn parse_tail(s: Option<&str>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kiri-logtest-{name}-{}", std::process::id()));
@@ -677,6 +726,40 @@ mod tests {
     }
 
     #[test]
+    fn a_follower_that_stops_reading_is_cut_off() {
+        let d = std::env::temp_dir().join(format!("kiri-log-follow-test-{}", std::process::id()));
+        let mut log = Log::new(d.clone(), &LogConfig::default());
+        let (tx, rx) = follow();
+        log.snapshot(Some(tx));
+        let line = vec![b'x'; 1023];
+        let mut chunk = Vec::new();
+        for _ in 0..64 {
+            chunk.extend_from_slice(&line);
+            chunk.push(b'\n');
+        }
+        // 256 MiB of output while the reader takes nothing
+        for _ in 0..4096 {
+            log.append(Stream::Stdout, 1, &chunk);
+        }
+        assert!(log.followers.is_empty(), "a reader that stopped is still queued");
+        let mut queued = 0;
+        while let Ok(r) = rx.try_recv() {
+            queued += r.data.len();
+        }
+        assert!(queued <= FOLLOW_BEHIND, "{queued} bytes queued");
+        // a reader that keeps up stays
+        let (tx, rx) = follow();
+        log.snapshot(Some(tx));
+        for _ in 0..4096 {
+            log.append(Stream::Stdout, 1, &chunk);
+            while rx.try_recv().is_ok() {}
+        }
+        assert_eq!(log.followers.len(), 1);
+        log.remove();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn splits_lines() {
         let parts: Vec<&[u8]> = split(b"a\nbb\nccc").collect();
         assert_eq!(parts, [&b"a\n"[..], b"bb\n", b"ccc"]);
@@ -718,7 +801,7 @@ mod tests {
         let d = tmp("memory");
         let mut log = Log::new(d.clone(), &LogConfig::default());
         log.keep_in_memory();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = follow();
         let _ = log.snapshot(Some(tx));
         let n = 3 * RING / 20;
         for i in 0..n {
@@ -727,7 +810,7 @@ mod tests {
         log.flush();
         // Nothing on disk, followers still fed.
         assert!(!d.join(FILE).exists());
-        assert_eq!(rx.try_iter().count(), n);
+        assert_eq!(rx.rx.try_iter().count(), n);
         let all: Vec<Record> = log.snapshot(None).tail(None).collect();
         let kept: usize = all.iter().map(|r| 17 + r.data.len()).sum();
         assert!(kept <= RING && kept > RING - 64, "{kept}");
@@ -761,12 +844,12 @@ mod tests {
         let d = tmp("follow");
         let mut log = Log::new(d, &LogConfig::default());
         log.append(Stream::Stdout, 1, b"one\ntw");
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = follow();
         let snap = log.snapshot(Some(tx));
         log.append(Stream::Stdout, 2, b"o\nthree\n");
         log.end_follow();
         assert_eq!(text(snap.tail(None)), "one\ntw");
-        assert_eq!(text(rx.iter()), "o\nthree\n");
+        assert_eq!(text(rx.rx.iter()), "o\nthree\n");
         log.remove();
     }
 

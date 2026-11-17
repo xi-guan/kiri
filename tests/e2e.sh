@@ -394,6 +394,8 @@ code init-missing-127 127 $D run --rm --init alpine no-such-binary
 t stderr "to-err" $D run --rm alpine sh -c 'echo to-err >&2'
 t big-output "100000" bash -c "$D run --rm alpine sh -c 'seq 1 100000' | tail -1"
 t output-bytes "5488895" bash -c "$D run --rm alpine sh -c 'seq 1 800000' | wc -c | tr -d ' '"
+# A client that stops reading holds the container up, not the engine's memory, and then gets every byte.
+t output-slow-reader "bounded 200000000" bash -c "pid=\$(lsof -t '$SOCK' 2>/dev/null | head -1); before=\$(ps -o rss= -p \$pid); $D run --rm alpine sh -c 'head -c 200000000 /dev/zero' | (sleep 6; [ \$((\$(ps -o rss= -p \$pid) - before)) -lt 100000 ] && printf 'bounded '; wc -c | tr -d ' ')"
 t killed-by-signal "137" $D run --rm alpine sh -c 'sh -c "kill -9 \$\$"; echo $?'
 
 section "run: config"

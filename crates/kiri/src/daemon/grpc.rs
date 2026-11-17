@@ -300,13 +300,13 @@ impl<R: ClientRead> ClientRead for PrefixReader<R> {
 impl<T: AsRef<[u8]> + Send> ClientRead for io::Cursor<T> {}
 
 struct StdoutReader {
-    rx: Receiver<(Stream, Vec<u8>)>,
+    rx: Receiver<super::vmlink::Chunk>,
     buf: Vec<u8>,
     pos: usize,
 }
 
 impl StdoutReader {
-    fn new(rx: Receiver<(Stream, Vec<u8>)>) -> StdoutReader {
+    fn new(rx: Receiver<super::vmlink::Chunk>) -> StdoutReader {
         StdoutReader { rx, buf: Vec::new(), pos: 0 }
     }
 }
@@ -315,12 +315,12 @@ impl Read for StdoutReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos == self.buf.len() {
             match self.rx.recv() {
-                Ok((Stream::Stdout, data)) if !data.is_empty() => {
+                Ok((Stream::Stdout, data, _credit)) if !data.is_empty() => {
                     self.buf = data;
                     self.pos = 0;
                 }
-                Ok((Stream::Stdout, _)) => {}
-                Ok((Stream::Stderr, data)) => {
+                Ok((Stream::Stdout, _, _)) => {}
+                Ok((Stream::Stderr, data, _credit)) => {
                     let msg = String::from_utf8_lossy(&data);
                     let msg = msg.trim();
                     if !msg.is_empty() {

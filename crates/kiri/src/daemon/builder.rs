@@ -927,19 +927,23 @@ fn exec_with_input(engine: &Engine, id: &str, argv: &[String], input: &mut dyn R
             return Err(e);
         }
     };
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        match input.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if engine.input(&exec, &buf[..n]).is_err() {
-                    break;
+    // output is taken while stdin goes in: a command that answers as it reads would stall at OUTPUT_WINDOW
+    let out = std::thread::scope(|s| {
+        let taken = s.spawn(move || rx.into_iter().flat_map(|(_, d, _)| d).collect::<Vec<u8>>());
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if engine.input(&exec, &buf[..n]).is_err() {
+                        break;
+                    }
                 }
             }
         }
-    }
-    let _ = engine.close_stdin(&exec);
-    let out: Vec<u8> = rx.into_iter().flat_map(|(_, d)| d).collect();
+        let _ = engine.close_stdin(&exec);
+        taken.join().unwrap_or_default()
+    });
     let code = engine.with_exec(&exec, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
     engine.forget_exec(&exec);
     Ok((code, String::from_utf8_lossy(&out).into_owned()))
@@ -1425,13 +1429,13 @@ fn buildctl_run(engine: &Engine, id: &str, dir: &str, o: &Options, argv: Vec<Str
         let mut partial = Vec::new();
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok((Stream::Stdout, data)) => {
+                Ok((Stream::Stdout, data, _credit)) => {
                     // A loader that stopped (a bad archive) is reported below.
                     if tx.as_ref().is_some_and(|t| t.send(data).is_err()) {
                         tx = None;
                     }
                 }
-                Ok((Stream::Stderr, data)) => {
+                Ok((Stream::Stderr, data, _credit)) => {
                     partial.extend_from_slice(&data);
                     while let Some(nl) = partial.iter().position(|b| *b == b'\n') {
                         let line = String::from_utf8_lossy(&partial[..=nl]).into_owned();

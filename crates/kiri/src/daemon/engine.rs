@@ -1448,7 +1448,7 @@ pub struct Container {
     start_owed: bool,
     /// `docker logs`: its output on disk, and who follows it.
     log: Arc<Mutex<super::logfile::Log>>,
-    attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    attached: Vec<Sender<super::vmlink::Chunk>>,
 }
 
 impl Container {
@@ -1499,7 +1499,7 @@ pub struct Exec {
     pub exit_code: Option<i32>,
     /// Its process while running; 0 otherwise.
     pub pid: u32,
-    attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    attached: Vec<Sender<super::vmlink::Chunk>>,
 }
 
 impl Exec {
@@ -1531,7 +1531,7 @@ fn drop_unstarted_execs(execs: &mut HashMap<String, Exec>, container_id: &str) {
 pub struct Logs {
     pub tty: bool,
     pub past: super::logfile::Snapshot,
-    pub live: Option<Receiver<super::logfile::Record>>,
+    pub live: Option<super::logfile::Following>,
 }
 
 fn lock_log(l: &Mutex<super::logfile::Log>) -> MutexGuard<'_, super::logfile::Log> {
@@ -3428,7 +3428,7 @@ impl Engine {
             }
         };
         let mut out = Vec::new();
-        for (_, data) in rx {
+        for (_, data, _) in rx {
             out.extend_from_slice(&data);
         }
         let code = self.with_exec(&id, |e| e.exit_code.unwrap_or(-1)).unwrap_or(-1);
@@ -4438,10 +4438,10 @@ impl Engine {
 
     fn on_event(&self, ev: Event<'_>) {
         match ev {
-            Event::Output { id, stream, data } => {
+            Event::Output { id, stream, data, credit } => {
                 let mut st = self.lock();
                 if let Some(c) = st.containers.get_mut(id) {
-                    c.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                    c.attached.retain(|tx| tx.send((stream, data.to_vec(), credit.clone())).is_ok());
                     // Written outside the engine's lock; holding the log's
                     // keeps the order `docker logs -f` sees.
                     let log = c.log.clone();
@@ -4449,7 +4449,7 @@ impl Engine {
                     drop(st);
                     log.append(stream, ns(SystemTime::now()), data);
                 } else if let Some(e) = st.execs.get_mut(id) {
-                    e.attached.retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                    e.attached.retain(|tx| tx.send((stream, data.to_vec(), credit.clone())).is_ok());
                 } else if let Some(tx) = st.steps.get(id) {
                     let _ = tx.send(StepEvent::Output(stream, data.to_vec()));
                 }
@@ -7363,7 +7363,7 @@ impl Engine {
 
     /// Subscribes to a container's output from now on. Returns the full id
     /// and whether it runs on a terminal (raw stream, no multiplexing).
-    pub fn attach(&self, key: &str) -> Result<(String, bool, Receiver<(Stream, Vec<u8>)>), Error> {
+    pub fn attach(&self, key: &str) -> Result<(String, bool, Receiver<super::vmlink::Chunk>), Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let (tx, rx) = mpsc::channel();
@@ -7390,7 +7390,7 @@ impl Engine {
         let mut log = lock_log(&log);
         drop(st);
         let (tx, live) = if follow && running {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = super::logfile::follow();
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -8688,11 +8688,11 @@ impl Engine {
 
     /// `docker exec` step two: start it. Output arrives on the receiver
     /// until the process exits.
-    pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
+    pub fn exec_start(&self, exec_id: &str) -> Result<(bool, Receiver<super::vmlink::Chunk>), Error> {
         self.exec_start_timeout(exec_id, Duration::from_secs(2))
     }
 
-    fn exec_start_timeout(&self, exec_id: &str, pause_wait: Duration) -> Result<(bool, Receiver<(Stream, Vec<u8>)>), Error> {
+    fn exec_start_timeout(&self, exec_id: &str, pause_wait: Duration) -> Result<(bool, Receiver<super::vmlink::Chunk>), Error> {
         let (tx, rx) = mpsc::channel();
         let exec_security;
         let (container_id, config, env) = {
@@ -10722,7 +10722,7 @@ impl Engine {
         let mut timed_out = false;
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-                Ok((_, data)) => {
+                Ok((_, data, _)) => {
                     // One byte past the limit is enough to know it was cut.
                     let room = (OUTPUT_LIMIT + 1).saturating_sub(out.len());
                     out.extend_from_slice(&data[..data.len().min(room)]);

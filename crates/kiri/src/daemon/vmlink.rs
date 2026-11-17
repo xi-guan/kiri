@@ -63,7 +63,8 @@ impl From<kiri_proto::FsEntry<'_>> for FileInfo {
 /// Something a container did, routed to the engine.
 #[derive(Debug)]
 pub enum Event<'a> {
-    Output { id: &'a str, stream: Stream, data: &'a [u8] },
+    /// Each follower keeps a clone of `credit` until it has passed `data` on.
+    Output { id: &'a str, stream: Stream, data: &'a [u8], credit: Credit },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
     /// The guest is short of memory right now, and what it can see: the
@@ -105,7 +106,7 @@ impl std::fmt::Debug for VmLink {
 /// separated from `kiri_vmm::Vm` so socket timeout and FIFO loss invariants
 /// can be unit-tested over a `UnixStream` pair.
 struct Channel {
-    writer: Mutex<Writer>,
+    writer: Arc<Mutex<Writer>>,
     /// Duplicate of the stream socket used to `shutdown(SHUT_RDWR)` without
     /// acquiring `writer` when a call times out or (on Linux) the agent exits.
     abort_conn: Arc<File>,
@@ -347,6 +348,64 @@ impl Windows {
     }
 }
 
+/// A process's output chunk on its way to followers: when the last holder drops it, the guest may send that much more.
+pub struct Share {
+    id: String,
+    bytes: usize,
+    consumed: Arc<Consumed>,
+}
+
+pub type Credit = Arc<Share>;
+
+/// What a follower receives: the chunk, and its share of the output window.
+pub type Chunk = (Stream, Vec<u8>, Credit);
+
+impl Share {
+    pub fn none() -> Credit {
+        Arc::new(Share { id: String::new(), bytes: 0, consumed: Arc::default() })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.consumed.add(&self.id, self.bytes);
+    }
+}
+
+impl std::fmt::Debug for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Share({}, {})", self.id, self.bytes)
+    }
+}
+
+/// Output taken by every follower and not yet reported, by process; a thread of its own reports it, never the reader.
+#[derive(Default)]
+struct Consumed {
+    pending: Mutex<(HashMap<String, usize>, bool)>,
+    ready: Condvar,
+}
+
+impl Consumed {
+    fn add(&self, id: &str, n: usize) {
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *g.0.entry(id.to_owned()).or_default() += n;
+        drop(g);
+        self.ready.notify_one();
+    }
+    fn close(&self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.ready.notify_one();
+    }
+    /// Everything taken since the last call, once there is some; None once the link is gone.
+    fn wait(&self) -> Option<HashMap<String, usize>> {
+        let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while g.0.is_empty() && !g.1 {
+            g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        if g.1 { None } else { Some(std::mem::take(&mut g.0)) }
+    }
+}
+
 /// Where the reader thread leaves `Usage` for whoever asked: a count of
 /// answers so far, and the latest one.
 #[derive(Default)]
@@ -371,13 +430,29 @@ impl Channel {
         let wins = windows.clone();
         let usage = Arc::new(UsageSlot::default());
         let slot = usage.clone();
+        let writer = Arc::new(Mutex::new(Writer::new(conn, write_timeout)));
+        let consumed = Arc::new(Consumed::default());
+        let (to_report, report_to, report_wins) = (consumed.clone(), writer.clone(), windows.clone());
+        std::thread::Builder::new().name("kiri-vm-credit".into()).spawn(move || {
+            while let Some(taken) = to_report.wait() {
+                for (id, bytes) in taken {
+                    let mut w = report_to.lock().unwrap_or_else(|e| e.into_inner());
+                    w.out.clear();
+                    Msg::OutputConsumed { id: &id, bytes: bytes.min(u32::MAX as usize) as u32 }.encode(&mut w.out);
+                    if w.write(&report_wins, None).is_err() {
+                        return;
+                    }
+                }
+            }
+        })?;
         std::thread::Builder::new().name("kiri-vm-reader".into()).spawn(move || {
             let mut frame = Vec::with_capacity(64 * 1024);
             while read_frame(&mut reader, &mut frame).is_ok() {
                 let msg = kiri_proto::decode(&frame);
                 let reply = match msg {
                     Ok(Msg::Output { id, stream, data }) => {
-                        on_event(Event::Output { id, stream, data });
+                        let credit = Arc::new(Share { id: id.to_owned(), bytes: data.len(), consumed: consumed.clone() });
+                        on_event(Event::Output { id, stream, data, credit });
                         continue;
                     }
                     // Not a reply: the guest measures on a thread and sends
@@ -439,10 +514,11 @@ impl Channel {
                 let _ = slot.send(Reply::Error("the VM stopped".into()));
             }
             on_event(Event::Lost);
+            consumed.close();
             wins.finish_loss();
         })?;
         Ok(Channel {
-            writer: Mutex::new(Writer::new(conn, write_timeout)),
+            writer,
             abort_conn,
             windows,
             usage,

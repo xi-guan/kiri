@@ -27,6 +27,8 @@ struct Proc {
     /// Set once reaped: (exit code, when).
     exited: Option<(i32, u64)>,
     input: VecDeque<u8>,
+    /// What of `OUTPUT_WINDOW` the host has not yet reported consumed; at 0 the process isn't read.
+    out_credit: usize,
     close_stdin_when_drained: bool,
     /// When a running TTY process last had its terminal hung up: no one
     /// held the pty open, as while systemd reopens /dev/console. Kept, and
@@ -231,7 +233,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             // Before its root is in place a child writes nothing there but
             // the reason it failed, which the agent keeps for `AwaitStart`.
             if p.run.entered() {
-                for fd in [&p.run.stdout, &p.run.stderr].into_iter().flatten() {
+                for fd in [&p.run.stdout, &p.run.stderr].into_iter().flatten().filter(|_| p.out_credit > 0) {
                     fds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
                 }
             }
@@ -402,9 +404,11 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             let p = procs.get_mut(&pid).expect("owner found it");
             let slot = if stream == Stream::Stdout { &mut p.run.stdout } else { &mut p.run.stderr };
             let fd = slot.as_ref().expect("polled fd is open").as_raw_fd();
+            let want = chunk.len().min(p.out_credit);
             // SAFETY: reading into a buffer we own from a descriptor we own.
-            let got = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let got = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), want) };
             if got > 0 {
+                p.out_credit -= got as usize;
                 p.tty_hup = None;
                 out.clear();
                 Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize] }.encode(&mut out);
@@ -608,6 +612,12 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     }
                     if let Some(fd) = target {
                         flush_input(procs, fd, &mut conn, &mut out)?;
+                    }
+                    continue;
+                }
+                Ok(Msg::OutputConsumed { id, bytes }) => {
+                    if let Some(p) = procs.values_mut().find(|p| p.run.id == id) {
+                        p.out_credit = (p.out_credit + bytes as usize).min(kiri_proto::OUTPUT_WINDOW);
                     }
                     continue;
                 }
@@ -1237,7 +1247,7 @@ fn running_rootfs(procs: &HashMap<libc::pid_t, Proc>, paths: &Paths, id: &str) -
 }
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
-    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None }
+    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), out_credit: kiri_proto::OUTPUT_WINDOW, close_stdin_when_drained: false, tty_hup: None }
 }
 
 fn reconcile_devsync(devsync: &mut super::devsync::DevSync, procs: &HashMap<libc::pid_t, Proc>) {

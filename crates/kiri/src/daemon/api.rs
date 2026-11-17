@@ -5219,8 +5219,8 @@ pub(super) fn wait_readable(stream: &UnixStream) {
 
 /// Sends output to an attached client: raw for a terminal, Docker's
 /// multiplexed frames otherwise. Ends when the process exits.
-fn pump(rx: std::sync::mpsc::Receiver<(Stream, Vec<u8>)>, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
-    for (stream, data) in rx {
+fn pump(rx: std::sync::mpsc::Receiver<super::vmlink::Chunk>, tty: bool, want_out: bool, want_err: bool, w: &mut UnixStream) -> io::Result<()> {
+    for (stream, data, _credit) in rx {
         let wanted = match stream {
             Stream::Stdout => want_out,
             Stream::Stderr => want_err,
@@ -5282,7 +5282,7 @@ fn exec_start(req: &Request, engine: &Arc<Engine>, id: &str, w: &mut UnixStream,
         Err(Error::BadRequest(m)) if !detach && m.starts_with("unable to start container process: ") => {
             let (tx, rx) = std::sync::mpsc::channel();
             let line = if tty_cfg { format!("{m}\r\n") } else { format!("{m}\n") };
-            let _ = tx.send((Stream::Stderr, line.into_bytes()));
+            let _ = tx.send((Stream::Stderr, line.into_bytes(), super::vmlink::Share::none()));
             drop(tx);
             http::upgrade_if_asked(req, w)?;
             pump(rx, tty_cfg, true, true, w)?;
@@ -11165,7 +11165,7 @@ mod resources_disk_tests {
             let m = "unable to start container process: exec: \"/etc/passwd\": permission denied";
             let (tx, rx) = std::sync::mpsc::channel();
             let line = if tty { format!("{m}\r\n") } else { format!("{m}\n") };
-            tx.send((Stream::Stderr, line.into_bytes())).unwrap();
+            tx.send((Stream::Stderr, line.into_bytes(), super::super::vmlink::Share::none())).unwrap();
             drop(tx);
             let hdr = if upgrade {
                 "POST /v1.47/exec/e1/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 16\r\n\r\n{\"Detach\":false}"

@@ -60,6 +60,8 @@ pub const MAX_OUTPUT_CHUNK: usize = 64 * 1024;
 /// reported consumed (`InputConsumed`). The guest buffers at most this much
 /// for a process that is not reading; the host blocks the client instead.
 pub const INPUT_WINDOW: usize = 4 << 20;
+/// Output in flight to a process's followers before `OutputConsumed`; past it the process isn't read, as Docker's attach blocks it.
+pub const OUTPUT_WINDOW: usize = 4 << 20;
 
 /// The wire version. The host refuses an agent with another one: 3 added
 /// `InputConsumed`, which the host waits on, so an older agent would leave
@@ -91,7 +93,8 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// layers. 15 added `store_id` to `Hello`, `LayerInventoryQuery` /
 /// `LayerInventory`, and `copy_op::PACK_LAYER`: an older agent's `Hello`
 /// lacks `store_id`.
-pub const PROTOCOL: u16 = 15;
+/// 16 added `OutputConsumed`, without which a process's output stops after `OUTPUT_WINDOW` bytes.
+pub const PROTOCOL: u16 = 16;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
@@ -303,6 +306,8 @@ pub enum Msg<'a> {
     /// Guest → host: the process took `bytes` more of its stdin, so the
     /// host may send that much more (see `INPUT_WINDOW`). Unsolicited.
     InputConsumed { id: &'a str, bytes: u32 },
+    /// Host → guest: every follower took `bytes` more of the process's output (see `OUTPUT_WINDOW`). Unsolicited.
+    OutputConsumed { id: &'a str, bytes: u32 },
     /// Host → guest: forward a published port in the kernel (nftables
     /// DNAT) instead of relaying it. Answered by `Ack` or `Error`. In the VM
     /// TCP only, and only from the uplink's gateway (see `UplinkQuery`).
@@ -1184,6 +1189,7 @@ pub mod kind {
     pub const START_EXEC: u16 = 89;
     pub const LAYER_INVENTORY_QUERY: u16 = 90;
     pub const LAYER_INVENTORY: u16 = 91;
+    pub const OUTPUT_CONSUMED: u16 = 92;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1281,6 +1287,7 @@ pub fn takes_no_reply(frame: &[u8]) -> bool {
                 | kind::CANCEL_START
                 | kind::DNS_RENAME
                 | kind::SET_EGRESS_ROUTES
+                | kind::OUTPUT_CONSUMED
         )
 }
 
@@ -1677,6 +1684,10 @@ impl Msg<'_> {
                 put_str(o, id);
                 put_u32(o, bytes);
             }),
+            Msg::OutputConsumed { id, bytes } => frame(out, kind::OUTPUT_CONSUMED, |o| {
+                put_str(o, id);
+                put_u32(o, bytes);
+            }),
             Msg::Publish(p) => frame(out, kind::PUBLISH, |o| {
                 put_str(o, p.id);
                 put_u32(o, u32::from(p.udp));
@@ -1991,6 +2002,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         },
         kind::ACK => Msg::Ack,
         kind::INPUT_CONSUMED => Msg::InputConsumed { id: r.str()?, bytes: r.u32()? },
+        kind::OUTPUT_CONSUMED => Msg::OutputConsumed { id: r.str()?, bytes: r.u32()? },
         kind::PUBLISH => Msg::Publish(Publish {
             id: r.str()?,
             udp: r.u32()? != 0,
@@ -2101,6 +2113,7 @@ mod tests {
         round(Msg::CloseStdin { id: "c1" });
         round(Msg::Resize { id: "c1", rows: 40, cols: 120 });
         round(Msg::InputConsumed { id: "c1", bytes: 65_536 });
+        round(Msg::OutputConsumed { id: "c1", bytes: 65_536 });
         round(Msg::Publish(Publish { id: "c1", udp: true, host_ip: [0, 0, 0, 0], host_port: 8080, to_ip: [172, 17, 0, 2], to_port: 80 }));
         round(Msg::Unpublish { id: "c1" });
     }
@@ -2397,6 +2410,7 @@ mod tests {
             kind::CANCEL_START,
             kind::DNS_RENAME,
             kind::SET_EGRESS_ROUTES,
+            kind::OUTPUT_CONSUMED,
         ];
         let request_reply = [
             kind::PING,
@@ -2471,7 +2485,7 @@ mod tests {
             cut[4..6].copy_from_slice(&k.to_le_bytes());
             assert!(!takes_no_reply(&cut), "kind {k} gets a reply");
         }
-        assert_eq!(seen.len(), 71, "every defined protocol kind must be classified");
+        assert_eq!(seen.len(), 72, "every defined protocol kind must be classified");
         assert!(!takes_no_reply(&[]), "a frame shorter than its header has no kind");
         assert!(!takes_no_reply(&[0u8; HEADER - 1]), "a partial header has no kind");
     }
