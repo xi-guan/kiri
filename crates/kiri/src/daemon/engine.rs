@@ -781,6 +781,19 @@ fn restart_backoff(attempt: u32) -> Duration {
     RESTART_BASE.saturating_mul(1 << attempt.min(10)).min(RESTART_CAP)
 }
 
+/// A run this long starts a container's restart delay over, as Docker does.
+const RUN_STABLE: Duration = Duration::from_secs(10);
+
+/// The wait before the policy restarts a container that ran for `ran`; `streak` counts its short runs in a row.
+fn restart_delay(streak: &mut u32, ran: Duration) -> Duration {
+    if ran >= RUN_STABLE {
+        *streak = 0;
+    }
+    let delay = restart_backoff(*streak);
+    *streak = streak.saturating_add(1);
+    delay
+}
+
 /// A VM up this long before it crashed starts the crash backoff over, as
 /// Docker resets a container's restart delay after 10 s of running.
 const VM_STABLE: Duration = Duration::from_secs(10);
@@ -1406,6 +1419,8 @@ pub struct Container {
     /// Set by `stop`/`kill`: no automatic restart until started again.
     pub stopped_by_user: bool,
     pub restart_count: u32,
+    /// Policy restarts in a row after runs shorter than RUN_STABLE: the restart delay.
+    restart_streak: u32,
     /// Exited, with its restart policy about to start it again.
     restart_pending: bool,
     /// How many times it has exited; `wait?condition=next-exit` waits for this to grow.
@@ -4233,6 +4248,7 @@ impl Engine {
                     vm_stopped: was_running || s.vm_stopped,
                     stopped_by_user: s.stopped_by_user,
                     restart_count: s.restart_count,
+                    restart_streak: 0,
                     restart_pending: false,
                     exits: 0,
                     size: None,
@@ -4539,7 +4555,8 @@ impl Engine {
                             // request): Start brings those back.
                             let engine_stop = SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) || self.parking.load(std::sync::atomic::Ordering::SeqCst) || self.is_stopped();
                             if wants && !c.spec.auto_remove && !engine_stop {
-                                let backoff = restart_backoff(c.restart_count);
+                                let ran = c.started.and_then(|at| at.elapsed().ok()).unwrap_or_default();
+                                let backoff = restart_delay(&mut c.restart_streak, ran);
                                 c.restart_count = c.restart_count.saturating_add(1);
                                 c.restart_pending = true;
                                 restart_in = Some(backoff);
@@ -5765,6 +5782,7 @@ impl Engine {
                 vm_stopped: false,
                 stopped_by_user: false,
                 restart_count: 0,
+                restart_streak: 0,
                 restart_pending: false,
                 exits: 0,
                 size: None,
@@ -5923,6 +5941,7 @@ impl Engine {
             if reason == Start::User {
                 c.stopped_by_user = false;
                 c.restart_count = 0;
+                c.restart_streak = 0;
             }
             // Shut under the same lock that marks it Running: an exec or
             // copy that sees Running also finds the gate shut.
@@ -11478,6 +11497,27 @@ fn detach_usb() {
 fn detach_usb() {}
 
 #[cfg(test)]
+mod restart_delay_tests {
+    use super::{RESTART_BASE, RESTART_CAP, RUN_STABLE, restart_delay};
+    use std::time::Duration;
+
+    #[test]
+    fn a_stable_run_starts_the_restart_delay_over() {
+        let mut streak = 0;
+        let quick = Duration::from_secs(1);
+        assert_eq!(restart_delay(&mut streak, quick), RESTART_BASE);
+        assert_eq!(restart_delay(&mut streak, quick), RESTART_BASE * 2);
+        for _ in 0..10 {
+            restart_delay(&mut streak, quick);
+        }
+        assert_eq!(restart_delay(&mut streak, quick), RESTART_CAP);
+        // weeks of running later, one crash is not a minute's wait
+        assert_eq!(restart_delay(&mut streak, RUN_STABLE), RESTART_BASE);
+        assert_eq!(restart_delay(&mut streak, quick), RESTART_BASE * 2);
+    }
+}
+
+#[cfg(test)]
 mod vm_end_tests {
     use super::{VmEnd, vm_end};
 
@@ -13843,6 +13883,7 @@ mod layer_gc_tests {
                 vm_stopped: false,
                 stopped_by_user: false,
                 restart_count: 0,
+                restart_streak: 0,
                 restart_pending: false,
                 exits: 0,
                 size: None,
@@ -14882,6 +14923,7 @@ mod volume_remove_tests {
             vm_stopped: true,
             stopped_by_user: true,
             restart_count: 4,
+            restart_streak: 0,
             restart_pending: true,
             exits: 4,
             size: Some((42, 132)),
@@ -15332,6 +15374,7 @@ mod exit_forwards_tests {
                 vm_stopped: false,
                 stopped_by_user: false,
                 restart_count: 0,
+                restart_streak: 0,
                 restart_pending: false,
                 exits: 0,
                 size: None,
