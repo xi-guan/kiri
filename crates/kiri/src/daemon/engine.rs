@@ -1514,6 +1514,8 @@ pub struct Exec {
     pub exit_code: Option<i32>,
     /// Its process while running; 0 otherwise.
     pub pid: u32,
+    /// When it was created or last stopped running: `sweep_execs` drops it EXEC_KEEP later.
+    idle_since: std::time::Instant,
     attached: Vec<Sender<super::vmlink::Chunk>>,
 }
 
@@ -2011,6 +2013,7 @@ struct State {
     vm_recovery_generation: u64,
     containers: HashMap<String, Container>,
     execs: HashMap<String, Exec>,
+    execs_swept: Option<std::time::Instant>,
     /// Exit codes of recently removed containers, for `wait?condition=removed`
     /// (that is how `docker run --rm` learns the exit status). Bounded.
     removed: VecDeque<(String, i32)>,
@@ -4491,6 +4494,7 @@ impl Engine {
                     }
                     if let Some(e) = st.execs.get_mut(id) {
                         e.running = false;
+                        e.idle_since = std::time::Instant::now();
                         e.exit_code = Some(code);
                         e.pid = 0;
                         e.attached.clear();
@@ -4719,6 +4723,7 @@ impl Engine {
                 st.execs.retain(|_, e| e.running || e.exit_code.is_some());
                 for e in st.execs.values_mut() {
                     e.end_with_vm();
+                    e.idle_since = std::time::Instant::now();
                 }
                 for h in st.health.values_mut() {
                     close_monitor(h);
@@ -8729,7 +8734,11 @@ impl Engine {
         let id = random_hex(32);
         let cmd = config.argv.join(" ");
         let internal = config.internal;
-        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, attached: Vec::new() });
+        if st.execs_swept.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            st.execs_swept = Some(std::time::Instant::now());
+            sweep_execs(&mut st, EXEC_KEEP);
+        }
+        st.execs.insert(id.clone(), Exec { id: id.clone(), container_id: container_id.clone(), config, running: false, exit_code: None, pid: 0, idle_since: std::time::Instant::now(), attached: Vec::new() });
         drop(st);
         if !internal {
             self.emit_container(&format!("exec_create: {cmd}"), &container_id, &[("execID", id.clone())]);
@@ -8891,6 +8900,7 @@ impl Engine {
             let mut st = self.lock();
             if let Some(x) = st.execs.get_mut(exec_id) {
                 x.running = false;
+                x.idle_since = std::time::Instant::now();
                 x.exit_code = Some(code);
                 x.attached.clear();
             }
@@ -9243,6 +9253,14 @@ fn note_removed(st: &mut State, id: &str, code: i32) {
     while st.removed.len() > 1024 {
         st.removed.pop_front();
     }
+}
+
+/// How long an exec that isn't running keeps its record for `docker exec inspect`; Docker sweeps every five minutes.
+const EXEC_KEEP: Duration = Duration::from_secs(300);
+
+/// Drops the records of execs not running for `keep`: nothing else does until their container is removed.
+fn sweep_execs(st: &mut State, keep: Duration) {
+    st.execs.retain(|_, e| e.running || e.idle_since.elapsed() < keep);
 }
 
 /// A BuildKit daemon that buildx runs for its docker-container driver.
@@ -11236,6 +11254,36 @@ mod vm_recovery_tests {
         assert!(st.containers[&id].restart_pending, "the restart stays pending, for Start to bring back");
         drop(st);
         engine.parking.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finished_exec_records_do_not_pile_up() {
+        let dir = std::env::temp_dir().join(format!("kiri-exec-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let image = Image {
+            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
+            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(), mirror: None,
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let id = engine.create(Some("execs".into()), spec, &image).unwrap();
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        let config = || ExecConfig { console_size: None, argv: vec!["true".into()], env: Vec::new(), cwd: String::new(), user: String::new(), tty: false, stdin: false, privileged: false, internal: true };
+        let ids: Vec<String> = (0..100).map(|_| engine.exec_create(&id, config()).unwrap()).collect();
+        let mut st = engine.lock();
+        // a client reads the exit code straight after: records of the last minutes stay
+        assert_eq!(st.execs.len(), 100);
+        st.execs.get_mut(&ids[0]).unwrap().running = true;
+        sweep_execs(&mut st, Duration::ZERO);
+        assert_eq!(st.execs.keys().collect::<Vec<_>>(), [&ids[0]], "only the running one is kept once the others are old");
+        st.containers.get_mut(&id).unwrap().status = Status::Exited;
+        drop(st);
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
