@@ -475,10 +475,19 @@ fn serve(mut client: TcpStream, engine: &Engine) -> io::Result<()> {
     }
     client.set_nodelay(true)?;
     let Some((head, guest)) = route(&mut client, engine, "http")? else { return Ok(()) };
-    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
+    proxy(client, &head, &guest.fd)?;
+    drop(guest);
+    Ok(())
+}
+
+/// A routed connection, both ways, each half-close passed on.
+fn proxy(mut client: TcpStream, head: &[u8], guest: &OwnedFd) -> io::Result<()> {
+    // the accept timeout bounds only the head; a client may then stay quiet for any time (SSE, HMR)
+    client.set_read_timeout(None)?;
+    let mut to_guest = std::fs::File::from(guest.try_clone()?);
     // What the client sent so far goes first, unchanged.
-    to_guest.write_all(&head)?;
-    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
+    to_guest.write_all(head)?;
+    let mut from_guest = std::fs::File::from(guest.try_clone()?);
     let mut client_read = client.try_clone()?;
     let up = std::thread::Builder::new().name("kiri-domain-up".into()).spawn(move || {
         let _ = io::copy(&mut client_read, &mut to_guest);
@@ -488,7 +497,6 @@ fn serve(mut client: TcpStream, engine: &Engine) -> io::Result<()> {
     let _ = io::copy(&mut from_guest, &mut client);
     let _ = client.shutdown(Shutdown::Write);
     let _ = up.join();
-    drop(guest);
     Ok(())
 }
 
@@ -1106,5 +1114,37 @@ mod tests {
     fn index_js_matches_compose_project_summary_for_custom_domain_services() {
         assert!(super::INDEX_JS.contains("g.querySelector(\"summary\")?.firstChild?.textContent"));
         assert!(super::INDEX_JS.contains("groupHit || li.textContent.toLowerCase().includes(t)"));
+    }
+
+    #[test]
+    fn a_slow_response_leaves_the_request_side_open() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut user = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client, _) = listener.accept().unwrap();
+        // the router's head timeout, scaled down
+        client.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let (ours, mut container) = UnixStream::pair().unwrap();
+        let relay = std::thread::spawn(move || super::proxy(client, b"GET / HTTP/1.1\r\n\r\n", &OwnedFd::from(ours)));
+
+        let mut head = [0u8; 18];
+        container.read_exact(&mut head).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        user.write_all(b"more").unwrap();
+        let mut more = [0u8; 4];
+        container.read_exact(&mut more).expect("the request side was closed while the response was pending");
+        assert_eq!(&more, b"more");
+        container.write_all(b"ok").unwrap();
+        drop(container);
+        let mut reply = String::new();
+        user.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ok");
+        drop(user);
+        relay.join().unwrap().unwrap();
     }
 }
