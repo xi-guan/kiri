@@ -13876,9 +13876,11 @@ mod layer_gc_tests {
         assert!(!engine.retained_layers().unwrap().contains(&stopped_l));
         assert!(engine.retained_layers().unwrap().contains(&running_l));
 
-        // Overwriting b:1 drops only_b immediately from the retained set.
+        // Overwriting b:1 leaves the old one untagged, only_b with it; removing that drops only_b.
         let fresh = hex_digest("7");
         engine.store.put_image(test_image("b:1", "e", &[&shared, &fresh])).unwrap();
+        assert!(engine.retained_layers().unwrap().contains(&only_b));
+        engine.store.remove_image(&hex_digest("b")).unwrap();
         let kept = engine.retained_layers().unwrap();
         assert!(!kept.contains(&only_b));
         assert!(kept.contains(&shared) && kept.contains(&fresh) && kept.contains(&running_l));

@@ -420,7 +420,7 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         return Err(Error::Conflict(why));
     }
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
-    // Without `-a` only untagged images go; Kiri keeps none of those around.
+    // Without `-a` only untagged images go: ones a newer image of the same name replaced.
     let dangling_only = f.bool("dangling").map_err(Error::BadRequest)?.unwrap_or(true);
     let until = prune_until(&f, "until")?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
@@ -428,7 +428,7 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut any_deleted = false;
     let mut reclaimed = 0u64;
     for i in engine.store.images()? {
-        if used.contains(&i.config_digest) || (dangling_only && !i.name.starts_with("sha256:")) {
+        if used.contains(&i.config_digest) || (dangling_only && !i.untagged()) {
             continue;
         }
         // Docker's rules (moby daemon/images/image_prune.go): the image

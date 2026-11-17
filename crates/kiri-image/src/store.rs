@@ -91,6 +91,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// Known by its ID alone: replaced by a newer image of its name, or loaded without one.
+    pub fn untagged(&self) -> bool {
+        self.name.starts_with("sha256:")
+    }
+
     /// The repository part of `name`: `alpine`, `ghcr.io/o/r`.
     pub fn repo(&self) -> &str {
         if let Some((repo, _)) = self.name.split_once('@') {
@@ -1275,6 +1280,12 @@ impl Store {
     pub fn put_image(&self, image: Image) -> io::Result<()> {
         let _lock = self.lock_index()?;
         let (replaced, mut images): (Vec<Image>, Vec<Image>) = self.read_locked()?.into_iter().partition(|i| i.name == image.name);
+        // as Docker's, the replaced one stays untagged while no other name holds it, so prune can reclaim its blobs
+        for old in &replaced {
+            if old.config_digest != image.config_digest && !images.iter().any(|i| i.config_digest == old.config_digest) {
+                images.push(Image { name: old.config_digest.clone(), ..old.clone() });
+            }
+        }
         images.push(image);
         self.write_index(&images)?;
         for old in &replaced {
@@ -2211,6 +2222,60 @@ mod tests {
     }
 
     #[test]
+    fn an_image_replaced_by_name_stays_untagged_until_removed() {
+        let root = scratch("replace-untagged");
+        let store = Store::open(&root).unwrap();
+        let blob = |data: &[u8]| {
+            let digest = sha256_digest(data);
+            let mut w = store.blob_writer(&digest).unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap();
+            digest
+        };
+        let layer = |data: &[u8]| Layer::new(blob(data), data.len() as u64, "application/vnd.oci.image.layer.v1.tar".into());
+        let image = |name: &str, config: &[u8], top: &[u8]| {
+            let config = blob(config);
+            Image {
+                name: name.into(),
+                digest: config.clone(),
+                index_digest: None,
+                config_digest: config,
+                layers: vec![layer(b"base"), layer(top)],
+                size: 0,
+                platform: "linux/arm64".into(),
+                created: String::new(),
+                pulled_at: 0,
+                config: RunConfig::default(),
+                mirror: None,
+            }
+        };
+        let names = || {
+            let mut n: Vec<String> = store.images().unwrap().into_iter().map(|i| i.name).collect();
+            n.sort();
+            n
+        };
+        let (v1, v2) = (image("app:dev", b"c1", b"t1"), image("app:dev", b"c2", b"t2"));
+        store.put_image(v1.clone()).unwrap();
+        store.put_image(v2.clone()).unwrap();
+        // the rebuild takes the name; the old build stays under its ID, its blobs with it
+        assert_eq!(names(), vec!["app:dev".to_string(), v1.config_digest.clone()]);
+        assert!(store.blob_path(&v1.layers[1].digest).unwrap().exists());
+        // the same build again leaves nothing behind
+        store.put_image(v2.clone()).unwrap();
+        assert_eq!(names().len(), 2);
+        // nor does replacing an image another name still holds
+        store.put_image(v2.tagged("app:keep".into())).unwrap();
+        store.put_image(image("app:dev", b"c3", b"t3")).unwrap();
+        assert_eq!(names(), vec!["app:dev".to_string(), "app:keep".into(), v1.config_digest.clone()]);
+        // removing the untagged one reclaims what only it used
+        store.remove_image(&v1.config_digest).unwrap();
+        assert!(!store.blob_path(&v1.layers[1].digest).unwrap().exists());
+        assert!(!store.blob_path(&v1.config_digest).unwrap().exists());
+        assert!(store.blob_path(&v1.layers[0].digest).unwrap().exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn finds_a_pull_by_index_digest_by_either_digest() {
         let root = std::env::temp_dir().join(format!("kiri-store-index-test-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
@@ -2548,8 +2613,8 @@ mod tests {
     }
 
     /// An image put under a name another image had (a commit, build, pull,
-    /// load or tag onto it) takes that image's place, and the blobs only the
-    /// old one used go as `remove_image` would delete them. Before, they
+    /// load or tag onto it) takes that image's name; the old one stays
+    /// untagged, and removing it frees the blobs only it used. Before, they
     /// stayed with no image naming them and nothing could remove them (#864).
     #[test]
     fn an_image_put_under_a_taken_name_frees_the_blobs_only_the_old_one_used() {
@@ -2587,9 +2652,12 @@ mod tests {
         store.put_image(img("app:latest", &new_cfg, None, None, &[&shared, &new_layer])).unwrap();
         assert!(has(&old_cfg) && has(&old_man) && has(&old_idx) && has(&old_layer), "app:v1 still names the old image");
 
-        // Its last name taken: its own config, manifest, index and layer go;
+        // Its last name taken: it stays untagged with its blobs, until removed;
+        // then its own config, manifest, index and layer go;
         // the shared layer and the new image's blobs stay.
         store.put_image(img("app:v1", &new_cfg, None, None, &[&shared, &new_layer])).unwrap();
+        assert!(has(&old_cfg) && has(&old_layer), "the untagged old image still uses them");
+        store.remove_image(&old_cfg.0).unwrap();
         assert!(!has(&old_cfg) && !has(&old_man) && !has(&old_idx) && !has(&old_layer), "nothing names the old image's blobs any more");
         assert!(has(&shared) && has(&new_cfg) && has(&new_layer), "the new image uses these");
 
@@ -2602,6 +2670,7 @@ mod tests {
         store.put_image(img("held:1", &held_cfg, None, None, &[&pinned_layer])).unwrap();
         let pin = store.pin(&pinned_layer.0);
         store.put_image(img("held:1", &new_cfg, None, None, &[&new_layer])).unwrap();
+        store.remove_image(&held_cfg.0).unwrap();
         assert!(has(&pinned_layer), "a pin still holds it");
         assert!(!has(&held_cfg), "unpinned old config went");
         drop(pin);
@@ -2674,6 +2743,7 @@ mod tests {
         let p_l2 = write_pinned(&layer2_digest, &layer2_bytes);
         store.put_image(img2.clone()).unwrap();
         drop((p_cfg2, p_l2));
+        store.remove_image(&cfg1_digest).unwrap();
         assert!(store.has_blob(&shared_digest, shared_size), "pin_existing protects blob across put_image");
         assert!(!store.has_blob(&cfg1_digest, cfg1_size), "unpinned cfg1 was freed");
         drop(existing_pin);

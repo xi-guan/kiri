@@ -2280,6 +2280,8 @@ needs buildx t build-dns "Address" bash -c "cd $BD && printf 'FROM $FA\nRUN nslo
 # A step has no process or core-size limit either, as on Docker Engine.
 needs buildx t build-ulimits "Max core file size unlimited unlimited bytes Max processes unlimited unlimited processes" bash -c "cd $BD && printf 'FROM $FA\nRUN %s\n' \"$LIMS\" > Dockerfile.lim && BUILDX_BUILDER=$BX perl -e 'alarm 300; exec @ARGV' $D build --no-cache --progress plain -f Dockerfile.lim . 2>&1"
 t build-fails "exit code: 3" bash -c "cd $BD && printf 'FROM $FA\nRUN exit 3\n' > Dockerfile.bad && BUILDX_BUILDER=$BX $D build -f Dockerfile.bad . 2>&1"
+# A rebuild takes the tag; the build it replaced stays, untagged, until removed (not left as unlisted blobs).
+t build-replaced-untagged "dangling removed" bash -c "cd $BD && old=\$($D images -q --no-trunc kiri-test/built) && echo changed > data.txt && BUILDX_BUILDER=$BX $D build --build-arg MSG=hello -t kiri-test/built . >/dev/null 2>&1 && $D images -q --no-trunc --filter dangling=true | grep -qx \"\$old\" && printf 'dangling '; $D rmi \"\$old\" >/dev/null 2>&1 && echo removed"
 # An image of 65 layers (alpine and 64 RUN lines) starts (#253): the
 # overlay's options naming each layer by digest no longer fit in one page.
 { echo "FROM $FA"; for i in $(seq 1 64); do echo "RUN echo $i > /layer-$i"; done; } > "$BD/Dockerfile.layers"
