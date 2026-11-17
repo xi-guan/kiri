@@ -86,6 +86,13 @@ pub const EGRESS_RELAY_PORT: u16 = 1038;
 /// Container interfaces stay below this, so any uplink MTU fits.
 const CONTAINER_MTU: u32 = 1500;
 
+/// The NAT network's gateway is the Mac: virtio-net takes its packets' checksums as good (guest/kernel/patches/0002).
+fn trust_host(gateway: [u8; 4]) {
+    if let Err(e) = std::fs::write("/sys/module/virtio_net/parameters/kiri_host", u32::from_be_bytes(gateway).to_string()) {
+        eprintln!("kiri-init: kiri_host: {e}");
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Lease {
     pub ip: [u8; 4],
@@ -1135,7 +1142,9 @@ impl Dhcp {
         self.apply_static_with(ip, prefix, gateway, dns, |lease| {
             let mut nl = Netlink::open(libc::NETLINK_ROUTE)?;
             netlink::add_address(&mut nl, index, lease.ip, lease.prefix)?;
-            netlink::add_default_route(&mut nl, index, lease.gateway)
+            netlink::add_default_route(&mut nl, index, lease.gateway)?;
+            trust_host(lease.gateway);
+            Ok(())
         })
     }
 
@@ -1199,6 +1208,7 @@ impl Dhcp {
                     netlink::add_default_route(&mut nl, self.index, lease.gateway)?;
                     *UPLINK_SUBNET.lock().unwrap_or_else(|e| e.into_inner()) = Some((netlink::mask_ipv4(lease.ip, lease.prefix), lease.prefix));
                     let _ = refresh_nat();
+                    trust_host(lease.gateway);
                     self.state = DhcpState::Bound;
                     self.lease = Some(lease);
                     return Ok(true);

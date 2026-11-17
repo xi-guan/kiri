@@ -4,6 +4,11 @@
 # into ~44 MTU-size IP fragments for the container to reassemble: one CPU
 # in softirq and ~9 Gbit/s. Marking them as TCP GSO packets with MTU-size
 # segments (what GRO builds) lets them pass the bridge and veth whole.
+# They often arrive with no checksum state: checked here once, they are
+# neither checked again by GRO nor cut into fragments and checked a third
+# time by the container (one CPU at ~15 Gbit/s, most of it in do_csum).
+# The Mac's own packets (published ports) are not checked at all: kiri-init
+# names its address in the kiri_host parameter, and they never cross a wire.
 --- a/drivers/net/virtio_net.c
 +++ b/drivers/net/virtio_net.c
 @@ -26,6 +26,7 @@
@@ -14,7 +19,7 @@
  
  static int napi_weight = NAPI_POLL_WEIGHT;
  module_param(napi_weight, int, 0444);
-@@ -2580,7 +2581,42 @@
+@@ -2580,7 +2581,53 @@
  	}
  	skb_set_hash(skb, virtio_net_hash_value(hdr_hash), rss_hash_type);
  }
@@ -26,6 +31,10 @@
 + * reassemble. Describe them as GRO would have built them, a TCP packet of
 + * MTU-size segments, so forwarding passes them on whole.
 + */
++/* the Mac's own address on the NAT network, set by kiri-init: its packets never cross a wire */
++static unsigned int kiri_host __read_mostly;
++module_param(kiri_host, uint, 0644);
++
 +static void virtnet_kiri_big_tcp(struct net_device *dev, struct sk_buff *skb)
 +{
 +	const struct iphdr *iph;
@@ -33,8 +42,6 @@
 +	unsigned int ihl, hlen, mss;
  
 +	if (skb->protocol != htons(ETH_P_IP) || skb->len <= dev->mtu || skb_is_gso(skb))
-+		return;
-+	if (skb->ip_summed != CHECKSUM_UNNECESSARY && skb->ip_summed != CHECKSUM_PARTIAL)
 +		return;
 +	if (!pskb_may_pull(skb, sizeof(struct iphdr)))
 +		return;
@@ -48,6 +55,15 @@
 +	hlen = ihl + th->doff * 4;
 +	if (th->doff < 5 || th->syn || th->fin || th->rst || hlen + 8 > dev->mtu || skb->len <= hlen)
 +		return;
++	/* unmarked, as the Mac's own traffic comes: trusted from the Mac, else checked once here (not by GRO and the container too) */
++	if (skb->ip_summed == CHECKSUM_NONE) {
++		if (iph->saddr != htonl(READ_ONCE(kiri_host)) && csum_tcpudp_magic(iph->saddr, iph->daddr, skb->len - ihl, IPPROTO_TCP,
++				      skb_checksum(skb, ihl, skb->len - ihl, 0)))
++			return;
++		skb->ip_summed = CHECKSUM_UNNECESSARY;
++	} else if (skb->ip_summed != CHECKSUM_UNNECESSARY && skb->ip_summed != CHECKSUM_PARTIAL) {
++		return;
++	}
 +	mss = dev->mtu - hlen;
 +	skb_shinfo(skb)->gso_size = mss;
 +	skb_shinfo(skb)->gso_type = SKB_GSO_TCPV4 | (th->cwr ? SKB_GSO_TCP_ECN : 0);
@@ -57,7 +73,7 @@
  static void virtnet_receive_done(struct virtnet_info *vi, struct receive_queue *rq,
  				 struct sk_buff *skb, u8 flags)
  {
-@@ -2611,6 +2647,7 @@
+@@ -2611,6 +2658,7 @@
  
  	skb_record_rx_queue(skb, vq2rxq(rq->vq));
  	skb->protocol = eth_type_trans(skb, dev);
