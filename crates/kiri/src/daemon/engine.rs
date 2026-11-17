@@ -2916,6 +2916,7 @@ impl Engine {
         engine.start_cpu_meter();
         engine.start_sleeper();
         engine.start_clock();
+        engine.start_log_flusher();
         engine.start_k8s_lb();
         #[cfg(target_os = "macos")]
         super::watch::start(Arc::downgrade(&engine));
@@ -5104,6 +5105,18 @@ impl Engine {
                 {
                     sent = m;
                 }
+            }
+        });
+    }
+
+    /// Writes out log buffers that output stopped filling: a log itself only flushes as more output comes.
+    fn start_log_flusher(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("kiri-log-flush".into()).spawn(move || loop {
+            std::thread::sleep(super::logfile::FLUSH_AFTER);
+            let Some(engine) = me.upgrade() else { return };
+            for log in engine.each(|c| (c.status == Status::Running).then(|| c.log.clone())) {
+                lock_log(&log).flush_if_due();
             }
         });
     }
@@ -11223,6 +11236,44 @@ mod vm_recovery_tests {
         assert!(st.containers[&id].restart_pending, "the restart stays pending, for Start to bring back");
         drop(st);
         engine.parking.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_running_containers_last_lines_reach_its_log_file() {
+        let dir = std::env::temp_dir().join(format!("kiri-log-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::boot(Store::open(&dir).unwrap()).unwrap();
+        let image = Image {
+            name: "test:local".into(), digest: "sha256:test".into(), index_digest: None, config_digest: "sha256:test".into(),
+            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(), mirror: None,
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let id = engine.create(Some("quiet".into()), spec, &image).unwrap();
+        let path = {
+            let mut st = engine.lock();
+            let c = st.containers.get_mut(&id).unwrap();
+            c.status = Status::Running;
+            let mut log = lock_log(&c.log);
+            // the first is written at once (nothing was flushed for a second), the second waits in the buffer
+            std::thread::sleep(super::super::logfile::FLUSH_AFTER);
+            log.append(kiri_proto::Stream::Stdout, 1, b"starting\n");
+            log.append(kiri_proto::Stream::Stdout, 2, b"listening on :8080\n");
+            log.path()
+        };
+        let on_disk = || std::fs::read(&path).unwrap_or_default().windows(9).any(|w| w == b"listening");
+        assert!(!on_disk());
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !on_disk() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(on_disk(), "the container went quiet and its last line never reached the file");
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Exited;
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }

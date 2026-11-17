@@ -50,7 +50,7 @@ const MAX_LINE: usize = 16 << 10;
 /// Anything claiming to be longer is a torn or foreign record.
 const MAX_RECORD: u32 = (MAX_LINE as u32) + 9;
 const FLUSH_BYTES: usize = 32 << 10;
-const FLUSH_AFTER: Duration = Duration::from_secs(1);
+pub(super) const FLUSH_AFTER: Duration = Duration::from_secs(1);
 const FILE: &str = "container.log";
 /// How much output a container kept in memory holds.
 const RING: usize = 1 << 20;
@@ -369,6 +369,13 @@ impl Log {
             self.file = None;
         }
         self.buf.clear();
+    }
+
+    /// Writes a buffer that has waited FLUSH_AFTER: for a timer, as `append` only checks while output comes.
+    pub fn flush_if_due(&mut self) {
+        if !self.buf.is_empty() && self.flushed.elapsed() >= FLUSH_AFTER {
+            self.flush();
+        }
     }
 
     /// Ends every `docker logs -f`: the container stopped.
@@ -864,6 +871,23 @@ mod tests {
         let mut log = Log::new(d.clone(), &LogConfig::default());
         log.append(Stream::Stderr, 2, b"next\n");
         assert_eq!(text(log.snapshot(None).tail(None)), "whole\nnext\n");
+        log.remove();
+    }
+
+    #[test]
+    fn a_log_gone_quiet_reaches_its_file_on_the_timer() {
+        let d = tmp("quiet");
+        let mut log = Log::new(d.clone(), &config("10m", "3"));
+        let on_disk = |needle: &[u8]| fs::read(d.join(FILE)).unwrap_or_default().windows(needle.len()).any(|w| w == needle);
+        log.flushed = Instant::now() - FLUSH_AFTER;
+        log.append(Stream::Stdout, 1, b"starting\n");
+        log.append(Stream::Stdout, 2, b"listening on :8080\n");
+        assert!(on_disk(b"starting") && !on_disk(b"listening"));
+        log.flush_if_due();
+        assert!(!on_disk(b"listening"), "not due yet");
+        log.flushed = Instant::now() - FLUSH_AFTER;
+        log.flush_if_due();
+        assert!(on_disk(b"listening on :8080"));
         log.remove();
     }
 
