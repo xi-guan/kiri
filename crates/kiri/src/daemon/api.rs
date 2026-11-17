@@ -566,7 +566,7 @@ pub(super) fn version() -> Value {
 fn info(engine: &Engine) -> Value {
     let states = engine.each(|c| Some(c.status));
     let running = states.iter().filter(|s| **s == Status::Running).count();
-    let images = engine.store.images().map(|v| v.len()).unwrap_or(0);
+    let images = engine.store.with_images(<[_]>::len).unwrap_or(0);
     let (mem_total, _) = engine.guest_memory().unwrap_or((0, 0));
     let mem_status = engine.memory_status();
     let mut v = json!({

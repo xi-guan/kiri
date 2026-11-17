@@ -5150,7 +5150,7 @@ impl Engine {
 
     /// Finds an image by the name a client used.
     pub fn image(&self, name: &str) -> io::Result<Option<Image>> {
-        Ok(image_named(self.store.images()?, name))
+        self.store.with_images(|images| image_named(images, name).cloned())
     }
 
     /// Finds an image by the name a client used, holding every blob it
@@ -5159,7 +5159,7 @@ impl Engine {
     /// them before the caller reads the config or sends layers.
     pub fn image_pinned(&self, name: &str) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
         self.store.with_images(|images| {
-            let image = image_named(images.to_vec(), name)?;
+            let image = image_named(images, name)?.clone();
             let pins = self.store.hold_image(&image);
             Some((image, pins))
         })
@@ -5173,7 +5173,7 @@ impl Engine {
         name: &str,
     ) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>, LayerPin<'_>)>> {
         self.store.with_images(|images| {
-            let image = image_named(images.to_vec(), name)?;
+            let image = image_named(images, name)?.clone();
             let pins = self.store.hold_image(&image);
             let layer_pin = self.pin_layers(image.layers.iter().map(|l| l.digest.as_str()));
             Some((image, pins, layer_pin))
@@ -9392,10 +9392,10 @@ fn seed_durable_unpacked_map(
 /// The image `name` means: a name, an ID, or `name@digest` and
 /// `name:tag@digest` by the platform manifest's digest or the index's it was
 /// pulled by.
-fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
+fn image_named<'a>(images: &'a [Image], name: &str) -> Option<&'a Image> {
     let reference = kiri_image::Reference::parse(name).ok();
     let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
-    images.into_iter().find(|i| {
+    images.iter().find(|i| {
         i.name == short
             || i.name == name
             || reference.as_ref().is_some_and(|r| i.matches(r))
@@ -9415,7 +9415,7 @@ fn ancestor_ids(images: &[Image], values: &[String]) -> Vec<String> {
         let is_id = !hex.is_empty() && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         images.iter().find(|i| is_id && i.config_digest.strip_prefix("sha256:").is_some_and(|h| h.starts_with(hex))).cloned()
     };
-    values.iter().filter_map(|v| image_named(images.to_vec(), v).or_else(|| by_id(v))).map(|i| i.config_digest).collect()
+    values.iter().filter_map(|v| image_named(images, v).cloned().or_else(|| by_id(v))).map(|i| i.config_digest).collect()
 }
 
 #[cfg(test)]
@@ -9474,7 +9474,7 @@ mod image_lookup_tests {
     }
 
     fn found(images: &[Image], name: &str) -> bool {
-        super::image_named(images.to_vec(), name).is_some()
+        super::image_named(images, name).is_some()
     }
 
     #[test]

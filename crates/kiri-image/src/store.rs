@@ -16,11 +16,12 @@
 //! index that does not parse (written by an older Kiri, or damaged) is moved
 //! aside as `images.json.corrupt-*` and what can be read from it is kept.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// The most an image config may be: real ones are a few KB.
 pub const MAX_CONFIG: u64 = 16 << 20;
@@ -166,6 +167,28 @@ pub struct Store {
     /// Optional per-store cap override (bytes) for `layer-tars/`; when `None`,
     /// uses `KIRI_LAYER_TAR_CACHE_MB` or [`DEFAULT_LAYER_TAR_CAP_BYTES`].
     layer_tar_cap: Mutex<Option<u64>>,
+    #[cfg(test)]
+    parses: AtomicU64,
+    #[cfg(test)]
+    writes: AtomicU64,
+}
+
+/// Which file `images.json` is: every change of the index is a new file renamed over the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    inode: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    fn of(m: &fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(m);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Stamp { inode, len: m.len(), modified: m.modified().ok() }
+    }
 }
 
 /// Default cap on cached unpacked layer tars in `layer-tars/` (1 GiB).
@@ -296,6 +319,10 @@ fn pinned(p: &Path) -> bool {
     PINNED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(p)
 }
 
+/// Each store's index as this process last read or wrote it, by root, and the file that was: see `Store::index`.
+static INDEX_CACHE: Mutex<IndexCache> = Mutex::new(BTreeMap::new());
+type IndexCache = BTreeMap<PathBuf, (Stamp, Arc<Vec<Image>>)>;
+
 /// Where the program writes error-level lines.
 pub type ErrorLog = fn(&str);
 static ERROR_LOG: OnceLock<ErrorLog> = OnceLock::new();
@@ -303,6 +330,10 @@ static ERROR_LOG: OnceLock<ErrorLog> = OnceLock::new();
 /// Called once by the daemon, so a damaged index is reported in its log.
 pub fn set_error_log(f: ErrorLog) {
     let _ = ERROR_LOG.set(f);
+}
+
+fn index_cache() -> MutexGuard<'static, IndexCache> {
+    INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn log_error(message: &str) {
@@ -427,6 +458,10 @@ impl Store {
             tars_made: AtomicU64::new(0),
             native: std::sync::atomic::AtomicBool::new(false),
             layer_tar_cap: Mutex::new(None),
+            #[cfg(test)]
+            parses: AtomicU64::new(0),
+            #[cfg(test)]
+            writes: AtomicU64::new(0),
         })
     }
 
@@ -1125,13 +1160,7 @@ impl Store {
     /// The image index. One that does not parse is repaired first, see
     /// [`Store::recover`], rather than failing every caller from then on.
     pub fn images(&self) -> io::Result<Vec<Image>> {
-        match self.read_index()? {
-            Index::Valid(images) => Ok(images),
-            Index::Corrupt(..) => {
-                let _lock = self.lock_index()?;
-                self.read_locked()
-            }
-        }
+        self.with_images(<[Image]>::to_vec)
     }
 
     /// Reads the image index under the in-process index lock and passes it to
@@ -1141,27 +1170,57 @@ impl Store {
     /// `f` must not call methods that re-acquire the index lock.
     pub fn with_images<T>(&self, f: impl FnOnce(&[Image]) -> T) -> io::Result<T> {
         let guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let images = match self.read_index()? {
-            Index::Valid(images) => images,
-            Index::Corrupt(..) => {
-                drop(guard);
-                let _lock = self.lock_index()?;
-                let images = self.read_locked()?;
-                return Ok(f(&images));
-            }
+        let Some(images) = self.index()? else {
+            drop(guard);
+            let _lock = self.lock_index()?;
+            let images = self.read_locked()?;
+            return Ok(f(&images));
         };
         Ok(f(&images))
     }
 
-    fn read_index(&self) -> io::Result<Index> {
-        match fs::read(self.root.join("images.json")) {
-            Ok(bytes) => Ok(match serde_json::from_slice(&bytes) {
+    /// The index, parsed only when the file on disk is not the one last read or written (the CLI's processes change it too); None if it doesn't parse.
+    fn index(&self) -> io::Result<Option<Arc<Vec<Image>>>> {
+        let on_disk = match fs::metadata(self.root.join("images.json")) {
+            Ok(m) => Some(Stamp::of(&m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some((known, images)) = index_cache().get(&self.root)
+            && on_disk == Some(*known)
+        {
+            return Ok(Some(images.clone()));
+        }
+        let (stamp, images) = match self.read_index()? {
+            (stamp, Index::Valid(images)) => (stamp, Arc::new(images)),
+            (_, Index::Corrupt(..)) => return Ok(None),
+        };
+        if let Some(stamp) = stamp {
+            index_cache().insert(self.root.clone(), (stamp, images.clone()));
+        }
+        Ok(Some(images))
+    }
+
+    /// The index and which file it was read from; no file is an empty index.
+    fn read_index(&self) -> io::Result<(Option<Stamp>, Index)> {
+        let mut file = match File::open(self.root.join("images.json")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, Index::Valid(Vec::new()))),
+            Err(e) => return Err(e),
+        };
+        // the stamp is of the file that is read, not of one renamed into its place meanwhile
+        let stamp = Stamp::of(&file.metadata()?);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        #[cfg(test)]
+        self.parses.fetch_add(1, Ordering::Relaxed);
+        Ok((
+            Some(stamp),
+            match serde_json::from_slice(&bytes) {
                 Ok(images) => Index::Valid(images),
                 Err(e) => Index::Corrupt(bytes, e),
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::Valid(Vec::new())),
-            Err(e) => Err(e),
-        }
+            },
+        ))
     }
 
     /// Takes the index lock. Everything that rewrites the index holds it from
@@ -1187,7 +1246,7 @@ impl Store {
 
     /// The index, read with the lock held, repairing it if it is damaged.
     fn read_locked(&self) -> io::Result<Vec<Image>> {
-        match self.read_index()? {
+        match self.read_index()?.1 {
             Index::Valid(images) => Ok(images),
             Index::Corrupt(bytes, error) => Ok(self.recover(&bytes, &error)),
         }
@@ -1256,7 +1315,7 @@ impl Store {
 
     pub fn find(&self, name: &str) -> io::Result<Option<Image>> {
         let r = Reference::parse(name).ok();
-        Ok(self.images()?.into_iter().find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r))))
+        self.with_images(|images| images.iter().find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r))).cloned())
     }
 
     /// As [`Store::find`], holding every blob the found image references
@@ -1349,13 +1408,27 @@ impl Store {
     /// Removes the image and deletes blobs no remaining image uses and
     /// nothing holds ([`Store::pin`]).
     pub fn remove_image(&self, name: &str) -> io::Result<Option<Image>> {
+        Ok(self.remove_images(&[name])?.pop())
+    }
+
+    /// [`Store::remove_image`] for several at once, with one read and one write of the index; returns those there were.
+    pub fn remove_images(&self, names: &[&str]) -> io::Result<Vec<Image>> {
         let _lock = self.lock_index()?;
-        let mut images = self.read_locked()?;
-        let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
-        let removed = images.remove(pos);
+        let (removed, images): (Vec<Image>, Vec<Image>) = self.read_locked()?.into_iter().partition(|i| names.contains(&i.name.as_str()));
+        if removed.is_empty() {
+            return Ok(removed);
+        }
         self.write_index(&images)?;
-        self.remove_unused_blobs(&removed, &images);
-        Ok(Some(removed))
+        let in_use: std::collections::HashSet<&str> = images.iter().flat_map(Image::referenced_digests).collect();
+        let mut deleted = Vec::new();
+        for d in removed.iter().flat_map(Image::referenced_digests) {
+            if !in_use.contains(d) && self.remove_unpinned(d) {
+                deleted.push(d.to_owned());
+            }
+        }
+        self.forget_diff_ids(&deleted);
+        crate::compress::forget_gzip_meta(&self.root, &deleted);
+        Ok(removed)
     }
 
     /// Deletes the blobs of `gone` that no image in `images` uses and
@@ -1392,7 +1465,7 @@ impl Store {
     /// `ingest/` holds any candidate orphan outside `images.json` and
     /// `keep_digests`.
     pub fn has_prune_candidates(&self, keep_digests: &[String]) -> io::Result<bool> {
-        let Index::Valid(images) = self.read_index()? else {
+        let Index::Valid(images) = self.read_index()?.1 else {
             return Ok(false);
         };
         if !matches!(crate::jsonfile::kept_copies(&self.root.join("images.json")), Ok(c) if c.is_empty()) {
@@ -1799,7 +1872,15 @@ impl Store {
     /// Callers hold the index lock.
     fn write_index(&self, images: &[Image]) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(images).map_err(io::Error::other)?;
-        crate::jsonfile::replace_at(&self.root.join("images.json"), &bytes, crate::jsonfile::Durable::Now, "index")
+        #[cfg(test)]
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        let path = self.root.join("images.json");
+        crate::jsonfile::replace_at(&path, &bytes, crate::jsonfile::Durable::Now, "index")?;
+        // what this process wrote is known without reading it back; the held index lock keeps any other writer from renaming over it before this stat
+        if let Ok(m) = fs::metadata(&path) {
+            index_cache().insert(self.root.clone(), (Stamp::of(&m), Arc::new(images.to_vec())));
+        }
+        Ok(())
     }
 }
 
@@ -2382,6 +2463,64 @@ mod tests {
         // And a pull by the pushed digest finds the image here.
         assert!(store.find(&format!("localhost:5000/built@{}", d("a"))).unwrap().is_some());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_index_is_read_again_only_when_its_file_changed() {
+        let root = scratch("cache");
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        for n in ["a:1", "b:1", "c:1"] {
+            store.put_image(named(n)).unwrap();
+        }
+        let parses = || store.parses.load(Ordering::Relaxed);
+        let before = parses();
+        for _ in 0..50 {
+            assert_eq!(names(&store), ["a:1", "b:1", "c:1"]);
+            assert!(store.find("b:1").unwrap().is_some());
+        }
+        assert_eq!(parses(), before, "an index nobody changed was read again");
+        // another process (the CLI) replaces the file: seen on the next read
+        let fewer = serde_json::to_vec_pretty(&store.images().unwrap()[..2]).unwrap();
+        fs::write(root.join("other.tmp"), fewer).unwrap();
+        fs::rename(root.join("other.tmp"), root.join("images.json")).unwrap();
+        assert_eq!(names(&store), ["a:1", "b:1"]);
+        assert_eq!(names(&store), ["a:1", "b:1"]);
+        assert_eq!(parses(), before + 1);
+        fs::remove_file(root.join("images.json")).unwrap();
+        assert!(names(&store).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removing_several_images_reads_and_writes_the_index_once() {
+        let root = scratch("remove-many");
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let blob = |n: usize| format!("sha256:{n:064}");
+        for n in 0..20 {
+            let mut w = store.blob_writer(&sha256_digest(format!("layer {}", n % 15).as_bytes())).unwrap();
+            w.write_all(format!("layer {}", n % 15).as_bytes()).unwrap();
+            let size = w.finish().unwrap();
+            let layer = Layer::new(sha256_digest(format!("layer {}", n % 15).as_bytes()), size, String::new());
+            store.put_image(Image { config_digest: blob(n), layers: vec![layer], ..named(&format!("img:{n}")) }).unwrap();
+        }
+        let (parses, writes) = (store.parses.load(Ordering::Relaxed), store.writes.load(Ordering::Relaxed));
+        let gone: Vec<String> = (0..15).map(|n| format!("img:{n}")).collect();
+        let mut asked: Vec<&str> = gone.iter().map(String::as_str).collect();
+        asked.push("never:there");
+        assert_eq!(store.remove_images(&asked).unwrap().len(), 15);
+        assert_eq!(store.parses.load(Ordering::Relaxed), parses + 1);
+        assert_eq!(store.writes.load(Ordering::Relaxed), writes + 1);
+        assert_eq!(names(&store), ["img:15", "img:16", "img:17", "img:18", "img:19"]);
+        // layers 0..4 are still used by img:15..19; 5..14 went with their images
+        for n in 0..15 {
+            let digest = sha256_digest(format!("layer {n}").as_bytes());
+            assert_eq!(store.blob_path(&digest).unwrap().exists(), n < 5, "layer {n}");
+        }
+        assert!(store.remove_images(&["never:there"]).unwrap().is_empty());
+        assert_eq!(store.writes.load(Ordering::Relaxed), writes + 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn scratch(tag: &str) -> PathBuf {

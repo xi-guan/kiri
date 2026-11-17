@@ -427,30 +427,35 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let mut deleted = Vec::new();
     let mut any_deleted = false;
     let mut reclaimed = 0u64;
-    for i in engine.store.images()? {
-        if used.contains(&i.config_digest) || (dangling_only && !i.untagged()) {
-            continue;
-        }
-        // Docker's rules (moby daemon/images/image_prune.go): the image
-        // config's labels must match `label` and not `label!`, and with
-        // `until` an image without a creation time stays.
-        let cfg = super::api::image_config_json(engine, &i.config_digest);
-        let created = cfg["created"].as_str().and_then(|c| time::docker_timestamp(c, std::time::SystemTime::now()));
-        if !f.labels(&super::api::image_labels_from(&cfg)) || (until.is_some() && !created.is_some_and(|c| before(until, c))) {
-            continue;
-        }
-        // The kept uncompressed copies of its layers go with their blobs.
-        let tars: Vec<(&str, u64)> = i.layers.iter().map(|l| (l.digest.as_str(), engine.store.layer_tar_size(&l.digest))).filter(|t| t.1 > 0).collect();
-        if engine.store.remove_image(&i.name)?.is_some() {
-            reclaimed += i.size;
-            reclaimed += tars.iter().filter(|(d, _)| engine.store.layer_tar_size(d) == 0).map(|t| t.1).sum::<u64>();
-            deleted.push(json!({"Untagged": i.name}));
-            engine.emit_image("untag", &i.config_digest, &i.name);
-            if !engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest) {
-                any_deleted = true;
-                deleted.push(json!({"Deleted": i.config_digest}));
-                engine.emit_image("delete", &i.config_digest, &i.name);
-            }
+    let candidates: Vec<(String, String)> = engine.store.with_images(|images| images.iter().filter(|i| !used.contains(&i.config_digest) && (!dangling_only || i.untagged())).map(|i| (i.name.clone(), i.config_digest.clone())).collect())?;
+    // Docker's rules (moby daemon/images/image_prune.go): the image
+    // config's labels must match `label` and not `label!`, and with
+    // `until` an image without a creation time stays.
+    let unused: Vec<&str> = candidates
+        .iter()
+        .filter(|(_, digest)| {
+            let cfg = super::api::image_config_json(engine, digest);
+            let created = cfg["created"].as_str().and_then(|c| time::docker_timestamp(c, std::time::SystemTime::now()));
+            f.labels(&super::api::image_labels_from(&cfg)) && (until.is_none() || created.is_some_and(|c| before(until, c)))
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // The kept uncompressed copies of their layers go with their blobs.
+    let layers: std::collections::HashSet<String> = engine.store.with_images(|images| images.iter().filter(|i| unused.contains(&i.name.as_str())).flat_map(|i| i.layers.iter().map(|l| l.digest.clone())).collect())?;
+    let tars: Vec<(u64, String)> = layers.into_iter().map(|d| (engine.store.layer_tar_size(&d), d)).filter(|t| t.0 > 0).collect();
+    let gone = engine.store.remove_images(&unused)?;
+    reclaimed += tars.iter().filter(|(_, d)| engine.store.layer_tar_size(d) == 0).map(|t| t.0).sum::<u64>();
+    let kept: std::collections::HashSet<String> = engine.store.with_images(|images| images.iter().map(|i| i.config_digest.clone()).collect())?;
+    // an image with several names is deleted with the last of them
+    let last: HashMap<&str, usize> = gone.iter().enumerate().map(|(n, i)| (i.config_digest.as_str(), n)).collect();
+    for (n, i) in gone.iter().enumerate() {
+        reclaimed += i.size;
+        deleted.push(json!({"Untagged": i.name}));
+        engine.emit_image("untag", &i.config_digest, &i.name);
+        if !kept.contains(&i.config_digest) && last[i.config_digest.as_str()] == n {
+            any_deleted = true;
+            deleted.push(json!({"Deleted": i.config_digest}));
+            engine.emit_image("delete", &i.config_digest, &i.name);
         }
     }
     let (_, blob_reclaimed) = engine.prune_blobs();
