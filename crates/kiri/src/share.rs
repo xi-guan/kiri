@@ -1623,7 +1623,7 @@ struct Lanes {
 /// One connection's queue of `Chunk` frames, written by its own thread.
 struct Lane {
     tx: mpsc::SyncSender<Vec<u8>>,
-    queued: AtomicUsize,
+    queued: Arc<AtomicUsize>,
 }
 
 /// Frames a lane's queue holds before a sender waits.
@@ -1657,6 +1657,25 @@ impl Lanes {
 }
 
 impl Lane {
+    /// A lane and its writer thread, which ends when the lane is dropped or `write` fails (`lost` is then called).
+    fn start(write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static, lost: impl FnOnce() + Send + 'static) -> Option<Arc<Lane>> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let counted = queued.clone();
+        // the thread holds no lane and no session: a lane holds `tx`, which would keep `recv` waiting for good
+        let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
+            while let Ok(f) = rx.recv() {
+                let r = write(&f);
+                counted.fetch_sub(f.len(), Ordering::Relaxed);
+                if r.is_err() {
+                    lost();
+                    break;
+                }
+            }
+        });
+        spawned.is_ok().then(|| Arc::new(Lane { tx, queued }))
+    }
+
     /// Queues a frame; false if the lane's writer has stopped.
     fn send(&self, frame: Vec<u8>) -> bool {
         self.queued.fetch_add(frame.len(), Ordering::Relaxed);
@@ -2067,20 +2086,15 @@ impl Session {
 
     /// Starts a writer thread for a lane that writes with `write`, and adds it.
     fn add_lane(self: &Arc<Self>, write: impl Fn(&[u8]) -> io::Result<()> + Send + 'static) {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LANE_QUEUE);
-        let lane = Arc::new(Lane { tx, queued: AtomicUsize::new(0) });
-        let (sess, me) = (self.clone(), lane.clone());
-        let spawned = std::thread::Builder::new().name("share-lane-out".into()).spawn(move || {
-            while let Ok(f) = rx.recv() {
-                let r = write(&f);
-                me.queued.fetch_sub(f.len(), Ordering::Relaxed);
-                if r.is_err() {
-                    sess.lost_lane();
-                    break;
-                }
+        let sess = Arc::downgrade(self);
+        let lane = Lane::start(write, move || {
+            if let Some(sess) = sess.upgrade() {
+                sess.lost_lane();
             }
         });
-        if spawned.is_ok() && !self.lanes.over.load(Ordering::Acquire) {
+        if let Some(lane) = lane
+            && !self.lanes.over.load(Ordering::Acquire)
+        {
             self.lanes.list.lock().unwrap_or_else(PoisonError::into_inner).push(lane);
         }
     }
@@ -3619,6 +3633,33 @@ mod tests {
         assert_eq!(super::encode_query_component("ada+x@acme.dev"), "ada%2Bx%40acme.dev");
         let e = super::sso_discover("not an email").unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_lanes_writer_thread_ends_with_its_lane() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        // held by the writer thread through its `write`: free again once the thread is gone
+        let held = Arc::new(AtomicUsize::new(0));
+        let written = held.clone();
+        let lane = super::Lane::start(
+            move |b| {
+                written.fetch_add(b.len(), Ordering::Relaxed);
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(lane.send(vec![0; 3]));
+        // what `Lanes::end` does when a session is over
+        drop(lane);
+        let until = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&held) > 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&held), 1, "the writer thread outlived its lane: one more thread and socket each reconnect");
+        assert_eq!(held.load(Ordering::Relaxed), 3, "what was queued is still written");
     }
 
     #[test]
