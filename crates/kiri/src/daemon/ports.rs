@@ -1623,6 +1623,40 @@ struct UdpSession {
     reader: JoinHandle<()>,
     // Keeps the connection open until the session ends.
     _guest: Option<kiri_vmm::VsockStream>,
+    _counted: UdpCount,
+}
+
+/// Each session is a thread, a 64 KiB buffer and about five descriptors.
+const MAX_UDP_SESSIONS: usize = MAX_TCP_SESSIONS / 2;
+const MAX_UDP_PORT_SESSIONS: usize = 1024;
+static UDP_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct UdpCount;
+
+impl UdpCount {
+    fn new() -> UdpCount {
+        UDP_SESSIONS.fetch_add(1, Ordering::Relaxed);
+        UdpCount
+    }
+}
+
+impl Drop for UdpCount {
+    fn drop(&mut self) {
+        UDP_SESSIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The session to close before one for `peer` opens: another host's source ports evict only its own oldest (loopback, the Mac, is not limited so).
+fn udp_evict(sessions: impl Iterator<Item = (SocketAddr, Instant)> + Clone, peer: SocketAddr) -> Option<SocketAddr> {
+    let remote = !peer.ip().is_loopback();
+    let its_own = sessions.clone().filter(move |(p, _)| remote && p.ip() == peer.ip());
+    if its_own.clone().count() >= MAX_PEER_SESSIONS {
+        return its_own.min_by_key(|(_, last)| *last).map(|(p, _)| p);
+    }
+    if sessions.clone().count() >= MAX_UDP_PORT_SESSIONS {
+        return sessions.min_by_key(|(_, last)| *last).map(|(p, _)| p);
+    }
+    None
 }
 
 impl UdpSession {
@@ -1688,12 +1722,14 @@ fn udp_loop_with(
             if !sessions.contains_key(&peer) {
                 // Cap sessions so a source-spoofing flood cannot exhaust
                 // threads and guest connections; drop the oldest to make room.
-                if sessions.len() >= 1024 {
-                    if let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last).map(|(p, _)| *p) {
-                        if let Some(s) = sessions.remove(&old) {
-                            s.close();
-                        }
+                if let Some(old) = udp_evict(sessions.iter().map(|(p, s)| (*p, s.last)), peer) {
+                    if let Some(s) = sessions.remove(&old) {
+                        s.close();
                     }
+                }
+                // every port's together, as a full conntrack table does: the datagram is dropped
+                if UDP_SESSIONS.load(Ordering::Relaxed) >= MAX_UDP_SESSIONS {
+                    continue;
                 }
                 match open_session(sock, peer) {
                     Ok(s) => {
@@ -1753,6 +1789,7 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
         last: Instant::now(),
         reader,
         _guest: Some(guest),
+        _counted: UdpCount::new(),
     })
 }
 
@@ -4440,6 +4477,25 @@ mod tests {
         assert_eq!(dial_loopback(port).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
+    #[test]
+    fn a_host_cycling_udp_source_ports_evicts_only_its_own() {
+        use super::{MAX_UDP_PORT_SESSIONS, udp_evict};
+        use std::net::SocketAddr;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ip: &str, port: u16, age: u64| (SocketAddr::new(ip.parse().unwrap(), port), t0 + Duration::from_secs(age));
+        let mut s: Vec<(SocketAddr, Instant)> = (0..MAX_PEER_SESSIONS as u16).map(|i| at("192.168.1.9", 40000 + i, 100 + u64::from(i))).collect();
+        s.push(at("192.168.1.7", 5353, 1));
+        // the flooding host's oldest goes, not the other host's older session
+        assert_eq!(udp_evict(s.iter().copied(), at("192.168.1.9", 50000, 0).0), Some(at("192.168.1.9", 40000, 0).0));
+        assert_eq!(udp_evict(s.iter().copied(), at("192.168.1.8", 50000, 0).0), None);
+        // the Mac's own clients are bounded only by the port's limit
+        let local: Vec<_> = (0..MAX_PEER_SESSIONS as u16 * 2).map(|i| at("127.0.0.1", 40000 + i, u64::from(i))).collect();
+        assert_eq!(udp_evict(local.iter().copied(), at("127.0.0.1", 50000, 0).0), None);
+        let full: Vec<_> = (0..MAX_UDP_PORT_SESSIONS as u16).map(|i| at("127.0.0.1", 1000 + i, 10 + u64::from(i))).collect();
+        assert_eq!(udp_evict(full.iter().copied(), at("127.0.0.1", 50000, 0).0), Some(at("127.0.0.1", 1000, 0).0));
+    }
+
     /// A clash names the other program holding the port, never Kiri itself.
     #[test]
     fn a_taken_port_names_the_program_that_has_it() {
@@ -6026,6 +6082,7 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                         last: std::time::Instant::now(),
                         reader,
                         _guest: None,
+                        _counted: super::UdpCount::new(),
                     })
                 });
             });
