@@ -199,6 +199,7 @@ pub fn accept(listener: &OwnedFd, root: &Path) {
         // SAFETY: the agent is single-threaded, so the child is a consistent copy; it only uses the connection, then exits.
         match unsafe { libc::fork() } {
             0 => {
+                sys::close_now(&sys::close_ranges(&[sock.as_raw_fd()]));
                 let code = match serve(fs::File::from(sock), root) {
                     Ok(()) => 0,
                     Err(e) => {
@@ -1476,6 +1477,56 @@ impl Drop for DirStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The child that unpacks a layer holds nothing of the agent's but its
+    /// own connection: a container's stdin it kept a copy of would see no
+    /// end of input until the unpack was over.
+    #[test]
+    fn a_layer_child_keeps_only_its_connection() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("kiri-layer-child-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layer.sock");
+        let listener = OwnedFd::from(UnixListener::bind(&path).unwrap());
+        let (stdin_r, stdin_w) = sys::pipe().unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let root = dir.clone();
+        std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            let _ = tid_tx.send(unsafe { libc::gettid() });
+            accept(&listener, &root);
+        });
+        let tid = tid_rx.recv().unwrap();
+        let conn = UnixStream::connect(&path).unwrap();
+        let children = format!("/proc/self/task/{tid}/children");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs::read_to_string(&children) {
+                Ok(s) if !s.trim().is_empty() => break,
+                Ok(_) => assert!(Instant::now() < deadline, "no layer child was forked"),
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(stdin_w);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut pfd = libc::pollfd { fd: stdin_r.as_raw_fd(), events: 0, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let n = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if n > 0 && pfd.revents & libc::POLLHUP != 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the layer child still holds the write end 5 s after it was dropped");
+        }
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// A complete header: tar-rs refuses to unpack one with empty uid/gid.
     fn header(size: u64, mode: u32) -> tar::Header {
