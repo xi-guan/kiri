@@ -235,7 +235,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             // Before its root is in place a child writes nothing there but
             // the reason it failed, which the agent keeps for `AwaitStart`.
             if p.run.entered() {
-                for fd in [&p.run.stdout, &p.run.stderr].into_iter().flatten().filter(|_| p.out_credit > 0) {
+                for fd in [&p.run.stdout, &p.run.stderr].into_iter().flatten().filter(|_| output_room(p, 1) > 0) {
                     fds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
                 }
             }
@@ -408,13 +408,13 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             }
             let Some((pid, stream)) = owner(procs, pfd.fd) else { continue };
             let p = procs.get_mut(&pid).expect("owner found it");
+            let want = output_room(p, chunk.len());
             let slot = if stream == Stream::Stdout { &mut p.run.stdout } else { &mut p.run.stderr };
             let fd = slot.as_ref().expect("polled fd is open").as_raw_fd();
-            let want = chunk.len().min(p.out_credit);
             // SAFETY: reading into a buffer we own from a descriptor we own.
             let got = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), want) };
             if got > 0 {
-                p.out_credit -= got as usize;
+                p.out_credit = p.out_credit.saturating_sub(got as usize);
                 p.tty_hup = None;
                 out.clear();
                 Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize] }.encode(&mut out);
@@ -1252,6 +1252,10 @@ fn running_rootfs(procs: &HashMap<libc::pid_t, Proc>, paths: &Paths, id: &str) -
     procs.values().any(|p| p.run.container.is_none() && p.run.id == id).then(|| paths.containers.join(id).join("rootfs"))
 }
 
+fn output_room(p: &Proc, chunk: usize) -> usize {
+    if p.exited.is_some() { chunk } else { chunk.min(p.out_credit) }
+}
+
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
     Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), out_credit: kiri_proto::OUTPUT_WINDOW, close_stdin_when_drained: false, tty_hup: None }
 }
@@ -1574,6 +1578,15 @@ fn polling_paused(exited: bool, tty_hup: Option<std::time::Instant>) -> bool {
 mod running_tests {
     use super::{Process, await_start, live_pid, netns_pid, new_proc, rename_allowed, running, running_pid, settle_roots};
     use std::collections::HashMap;
+
+    #[test]
+    fn an_exited_process_is_read_to_the_end_whatever_the_hosts_credit() {
+        let mut p = new_proc(Process::for_test("c1", 100), 0, 0);
+        p.out_credit = 0;
+        assert_eq!(super::output_room(&p, 4096), 0, "a live one waits for the host to take what it sent");
+        p.exited = Some((137, 0));
+        assert_eq!(super::output_room(&p, 4096), 4096, "its exit goes out only after its output, so docker stop would never see it");
+    }
 
     #[test]
     fn a_dns_rename_changes_only_a_live_containers_own_address() {
