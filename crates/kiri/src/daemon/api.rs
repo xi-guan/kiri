@@ -5148,8 +5148,9 @@ fn wait(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     // and only then start the container.
     http::begin_stream(w, 200, "application/json")?;
     let condition = req.query("condition").unwrap_or("not-running");
-    let body = match engine.wait(&id, condition) {
-        Ok(code) => json!({"StatusCode": code, "Error": null}),
+    let body = match engine.wait_while(&id, condition, || !super::ops::gone(w)) {
+        Ok(Some(code)) => json!({"StatusCode": code, "Error": null}),
+        Ok(None) => return Ok(Next::Close),
         Err(_) => json!({"StatusCode": 0, "Error": null}),
     };
     http::chunk(w, format!("{body}\n").as_bytes())?;
@@ -5394,7 +5395,13 @@ fn logs(req: &Request, engine: &Engine, id: &str, w: &mut UnixStream) -> io::Res
     http::chunk(w, &out)?;
     out.clear();
     if let (Some(rx), false) = (logs.live, ended) {
-        'live: while let Ok(r) = rx.recv() {
+        'live: loop {
+            let r = match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(r) => r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if super::ops::gone(w) => return Ok(Next::Close),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let mut next = Some(r);
             // Whatever else is already waiting goes in the same chunk.
             while let Some(r) = next {
@@ -6301,6 +6308,39 @@ mod tests {
             name: name.into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
             layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
         }
+    }
+
+    /// A `logs -f` or `wait` client that hangs up on a container with nothing
+    /// to say lets its thread and connection go: the window's Logs view opens
+    /// one on each visit, and the connections are capped.
+    #[test]
+    fn a_follower_that_hangs_up_on_a_quiet_container_lets_go() {
+        use std::io::{Read, Write};
+        let (root, engine) = engine_in("hang-up", false);
+        let image = test_image("quiet:1");
+        engine.store.put_image(image.clone()).unwrap();
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": image.name, "image_id": image.config_digest, "entrypoint": [], "cmd": ["sleep", "infinity"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let id = engine.create(Some("quiet".into()), spec, &image).unwrap();
+        for (method, path) in [("GET", format!("/containers/{id}/logs?follow=1&stdout=1")), ("POST", format!("/containers/{id}/wait?condition=removed"))] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (done, served) = std::sync::mpsc::channel();
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(serve(server, engine, Caller::Host).is_ok());
+            });
+            client.write_all(format!("{method} {path} HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap();
+            let mut head = [0u8; 12];
+            client.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200", "{path}: the stream is open");
+            drop(client);
+            assert!(served.recv_timeout(Duration::from_secs(5)).is_ok(), "{path}: still held 5 s after the client left");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

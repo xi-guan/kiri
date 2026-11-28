@@ -32,7 +32,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -246,12 +246,12 @@ impl Follower {
 }
 
 impl Following {
-    pub fn recv(&self) -> Result<Record, RecvError> {
-        self.rx.recv().inspect(|r| self.took(r))
-    }
-
     pub fn try_recv(&self) -> Result<Record, TryRecvError> {
         self.rx.try_recv().inspect(|r| self.took(r))
+    }
+
+    pub fn recv_timeout(&self, wait: Duration) -> Result<Record, RecvTimeoutError> {
+        self.rx.recv_timeout(wait).inspect(|r| self.took(r))
     }
 
     fn took(&self, r: &Record) {

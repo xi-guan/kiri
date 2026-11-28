@@ -7515,6 +7515,12 @@ impl Engine {
     /// Blocks until the condition holds. Returns the exit code.
     /// `condition`: `not-running` (default), `next-exit` or `removed`.
     pub fn wait(&self, key: &str, condition: &str) -> Result<i32, Error> {
+        Ok(self.wait_while(key, condition, || true)?.unwrap_or_default())
+    }
+
+    /// As [`Engine::wait`], giving up (None) once `waiting`, asked every
+    /// half second, says nobody waits any more.
+    pub fn wait_while(&self, key: &str, condition: &str, waiting: impl Fn() -> bool) -> Result<Option<i32>, Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
         let exits_before = st.containers.get(&id).map_or(0, |c| c.exits);
@@ -7523,17 +7529,26 @@ impl Engine {
                 None => {
                     // Its first exit is the real one: ids are never reused.
                     let code = st.removed.iter().find(|(r, _)| *r == id).map_or(0, |(_, c)| *c);
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
                 Some(c) => match condition {
                     "removed" => {}
-                    "next-exit" if c.exits > exits_before => return Ok(c.exit_code),
+                    "next-exit" if c.exits > exits_before => return Ok(Some(c.exit_code)),
                     "next-exit" => {}
-                    _ if c.status != Status::Running => return Ok(c.exit_code),
+                    _ if c.status != Status::Running => return Ok(Some(c.exit_code)),
                     _ => {}
                 },
             }
-            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+            let (guard, woke) = self.changed.wait_timeout(st, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner());
+            if woke.timed_out() {
+                drop(guard);
+                if !waiting() {
+                    return Ok(None);
+                }
+                st = self.lock();
+            } else {
+                st = guard;
+            }
         }
     }
 
