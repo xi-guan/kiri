@@ -1,0 +1,16 @@
+# Header: 0011 checks every packet the device left unmarked, the Mac's own too,
+# which 0002 takes unchecked (kiri_host): one more pass over every byte of a
+# published-port upload. Packets from kiri_host skip 0011, as before it.
+--- a/drivers/net/virtio_net.c
++++ b/drivers/net/virtio_net.c
+@@ -2812,7 +2812,9 @@
+ 
+ 	skb_record_rx_queue(skb, vq2rxq(rq->vq));
+ 	skb->protocol = eth_type_trans(skb, dev);
+-	virtnet_kiri_fix_csum(skb);
++	if (skb->protocol != htons(ETH_P_IP) || !pskb_may_pull(skb, sizeof(struct iphdr)) ||
++	    ((const struct iphdr *)skb->data)->saddr != htonl(READ_ONCE(kiri_host)))
++		virtnet_kiri_fix_csum(skb);
+ 	virtnet_kiri_big_tcp(dev, skb);
+ 	pr_debug("Receiving skb proto 0x%04x len %i type %i\n",
+ 		 ntohs(skb->protocol), skb->len, skb->pkt_type);
